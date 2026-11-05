@@ -43,3 +43,41 @@ def test_near_repeats_catches_short_range_repetition():
     assert near_repeats(clean, span).item() == 0
     assert near_repeats(stutter, span).item() >= 3
     assert near_repeats(alternate, span).item() >= 3
+
+
+def test_nucleus_keeps_the_smallest_set_reaching_top_p():
+    from stage3.two_stream.rlvr import nucleus
+    probs = torch.tensor([[0.5, 0.3, 0.15, 0.05]])
+    assert torch.allclose(nucleus(probs, 0.9), torch.tensor([[0.5, 0.3, 0.15, 0.0]]) / 0.95)
+    assert torch.allclose(nucleus(probs, 0.5), torch.tensor([[1.0, 0.0, 0.0, 0.0]]))
+    assert torch.allclose(nucleus(probs, 1.0), probs)
+
+
+def test_top_p_one_leaves_sampling_unchanged_and_causal_continuation_only_reads_left():
+    torch.manual_seed(0)
+    model = TwoStreamLM(30, N, 32, 2, 2, 64).eval()
+    visible = visibility("reverse", C["prompt"], C["blocks"], C["block_size"], 8, 8)
+    clock = layout(C)[0]
+    real = torch.randint(0, 30, (3, N))
+    a = rollout_a1(model, visible, clock, C, real, 1, 0, 2, torch.Generator().manual_seed(5))[0]
+    b = rollout_a1(model, visible, clock, C, real, 1, 0, 2, torch.Generator().manual_seed(5), top_p=1.0)[0]
+    assert torch.equal(a, b)
+
+    from stage3.two_stream.fill_eval import clock_of
+    c = {"schedule": "causal", "segment": 1, "prompt": 4, "blocks": 3, "block_size": 16}
+    causal = visibility("causal", c["prompt"], c["blocks"], c["block_size"])
+    start = c["prompt"] + 1 * c["block_size"]
+    changed = real.clone()
+    changed[:, start + 8:] = (changed[:, start + 8:] + 1) % 30      # 改掉片段右边的全部真实文本
+    x = rollout_a1(model, causal, clock_of(c), c, real, 1, 0, 1, torch.Generator().manual_seed(3), front=8)[0]
+    y = rollout_a1(model, causal, clock_of(c), c, changed, 1, 0, 1, torch.Generator().manual_seed(3), front=8)[0]
+    assert torch.equal(x[:, start:start + 8], y[:, start:start + 8])   # causal 续写看不到右边
+
+
+def test_truncate_applies_top_k_then_top_p():
+    from stage3.two_stream.rlvr import truncate
+    probs = torch.tensor([[0.4, 0.3, 0.2, 0.1]])
+    assert torch.allclose(truncate(probs), probs)
+    assert torch.allclose(truncate(probs, top_k=2), torch.tensor([[0.4, 0.3, 0.0, 0.0]]) / 0.7)
+    # top-k 3 后是 [4/9, 3/9, 2/9]；top-p 0.7 留下前两个（4/9 < 0.7 ≤ 7/9）
+    assert torch.allclose(truncate(probs, top_p=0.7, top_k=3), torch.tensor([[4 / 7, 3 / 7, 0.0, 0.0]]))

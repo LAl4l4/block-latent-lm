@@ -49,15 +49,36 @@ def layout(c):
     return clock, front, front
 
 
-def write_positions(model, ids, visible, clock, prompt, positions, generator):
-    """按调度顺序在 positions 上逐轮采样（就地写入 ids），返回采样时的 log π，[batch, len]。"""
+def nucleus(probs, top_p):
+    """top-p（nucleus）截断：只保留累计概率达到 top_p 的最小词集，再归一化。probs [..., V]。"""
+    sorted_p, order = probs.sort(-1, descending=True)
+    keep = sorted_p.cumsum(-1) - sorted_p < top_p          # 加上自己之前还没到 top_p 的词都保留
+    kept = torch.zeros_like(probs).scatter(-1, order, sorted_p * keep)
+    return kept / kept.sum(-1, keepdim=True)
+
+
+def truncate(probs, top_p=1.0, top_k=0):
+    """先 top-k（只留概率最大的 k 个词），再在剩下的分布上做 top-p；都不截断时原样返回。"""
+    if top_k:
+        kth = probs.topk(top_k, -1).values[..., -1:]
+        probs = torch.where(probs >= kth, probs, torch.zeros_like(probs))
+        probs = probs / probs.sum(-1, keepdim=True)
+    return probs if top_p >= 1.0 else nucleus(probs, top_p)
+
+
+def write_positions(model, ids, visible, clock, prompt, positions, generator, top_p=1.0, top_k=0):
+    """按调度顺序在 positions 上逐轮采样（就地写入 ids），返回采样时的 log π，[batch, len]。
+
+    top_p < 1 或 top_k > 0 时截断后采样；返回的 log π 仍是未截断的分布（RL 只用不截断的采样）。
+    """
     order = clock[positions - prompt]
     logp = torch.zeros(ids.shape[0], len(positions), device=ids.device)
     for t in sorted(set(order.tolist())):
         index = (order == t).nonzero(as_tuple=True)[0]
         chosen = positions[index]
         lp = model(ids, visible, chosen).float().log_softmax(-1)
-        draws = torch.multinomial(lp.exp().flatten(0, 1), 1, generator=generator)
+        probs = truncate(lp.exp(), top_p, top_k)
+        draws = torch.multinomial(probs.flatten(0, 1), 1, generator=generator)
         draws = draws.view(ids.shape[0], -1)
         ids[:, chosen] = draws
         logp[:, index] = lp.gather(-1, draws[..., None])[..., 0]
@@ -65,19 +86,22 @@ def write_positions(model, ids, visible, clock, prompt, positions, generator):
 
 
 @torch.no_grad()
-def rollout_a1(model, visible, clock, c, real, block, keep, draws, generator):
+def rollout_a1(model, visible, clock, c, real, block, keep, draws, generator, top_p=1.0, front=None,
+               top_k=0):
     """A1：只重写第 block 块的前半段；前 keep 个词每条上下文写一次，其余采 draws 条。
 
+    front 默认取调度的前半段长度；causal 模型没有前半段，调用方传入 front 即为从块首续写 front 个词。
     返回 (ids [batch·draws, N], 补全位置, 采样时的 log π)。
     """
-    prompt, size, front = c["prompt"], c["block_size"], c["block_size"] - c["segment"]
+    prompt, size = c["prompt"], c["block_size"]
+    front = front or size - c["segment"]
     start = prompt + block * size
     positions = torch.arange(start, start + front, device=real.device)
     ids = real.clone()
     if keep:
-        write_positions(model, ids, visible, clock, prompt, positions[:keep], generator)
+        write_positions(model, ids, visible, clock, prompt, positions[:keep], generator, top_p, top_k)
     ids = ids.repeat_interleave(draws, 0)
-    logp = write_positions(model, ids, visible, clock, prompt, positions[keep:], generator)
+    logp = write_positions(model, ids, visible, clock, prompt, positions[keep:], generator, top_p, top_k)
     return ids, positions[keep:], logp
 
 
@@ -138,7 +162,8 @@ def probe(args):
                 fpos = torch.arange(start, start + front, device=device)
                 bpos = torch.arange(start + front, start + size, device=device)
                 with autocast():
-                    own, _, _ = rollout_a1(model, visible, clock, c, real, block, 0, 1, gen)
+                    own, _, _ = rollout_a1(model, visible, clock, c, real, block, 0, 1, gen,
+                                           top_p=args.top_p)
                 for name, score in judges.items():
                     add = score(own, block) - score(real, block)
                     sums[f"A1 excess | {name}"] = sums.get(f"A1 excess | {name}", 0) + add.sum(0)
@@ -314,6 +339,7 @@ def main():
     pp.add_argument("--batch-size", type=int, default=128)
     pp.add_argument("--seed", type=int, default=11)
     pp.add_argument("--out", type=Path)
+    pp.add_argument("--top-p", type=float, default=1.0, help="A1 重写时的 nucleus 截断（1 = 不截断）")
     pp.add_argument("--device", default="cuda")
     for name in ("calibrate", "train"):
         q = sub.add_parser(name)
