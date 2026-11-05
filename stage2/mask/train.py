@@ -29,6 +29,7 @@ from common.training import append_record, precision_context
 def arm_name(args):
     mix = f"mix{round(args.mix_causal * 100)}" if args.mix_causal else ""
     mix += "refine" if args.refine else ""
+    mix += f"-ep{args.epochs:g}" if getattr(args, "epochs", 0) > 0 else ""
     if args.schedule in ("causal", "delayed", "landing"):
         return f"{args.schedule}{mix}-s{args.seed}"
     if args.schedule == "reverse" and args.segment > 1:
@@ -97,6 +98,8 @@ def main():
     p.add_argument("--heads", type=int, default=4)
     p.add_argument("--ff-dim", type=int, default=768)
     p.add_argument("--steps", type=int, default=5000)
+    p.add_argument("--epochs", type=float, default=0.0,
+                   help=">0：按 epoch 无放回遍历训练集（随机起始偏移、不重叠窗口、打乱），步数由此决定")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--warmup", type=int, default=200)
@@ -132,6 +135,11 @@ def main():
     length = args.prompt + args.blocks * args.block_size
     train = Windows(args.data / "train.bin", length)
     dev = Windows(args.data / "dev.bin", length)
+    epoch_stream = None
+    if args.epochs > 0:
+        # 按 epoch 无放回遍历，步数由 epoch 数决定（覆盖 --steps）
+        args.steps = math.ceil(args.epochs * train.epoch_windows() / args.batch_size)
+        epoch_stream = train.epoch_starts(random.Random(args.seed + 7))
     visible = visibility(
         args.schedule, args.prompt, args.blocks, args.block_size, args.stagger,
         args.segment,
@@ -166,7 +174,9 @@ def main():
     with GracefulStop() as stop:
         for step in range(1, args.steps + 1):
             begin = time.perf_counter()
-            ids = train.batch(train.random_starts(rng, args.batch_size)).to(device)
+            starts = ([next(epoch_stream) for _ in range(args.batch_size)] if epoch_stream
+                      else train.random_starts(rng, args.batch_size))
+            ids = train.batch(starts).to(device)
             with autocast():
                 mask = causal if mixer.random() < args.mix_causal else visible
                 logits = model(ids, mask, targets)

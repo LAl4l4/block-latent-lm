@@ -16,6 +16,9 @@
 或 z 与已写的词对不上时仍往回收；做法与 window 实验相同（stage3.window.train.corrupt）：
 每份 30% 概率给 z 加噪，15% 概率整份换成批内另一条序列的同一份，其余生成词 10% 换成随机词。
 E 和后验仍读真实文本。
+
+--drift-front：有针对性的 robust。只弄乱每份后写那一段（按段倒序时的前半段）的输入，换成模型
+自己的采样；后半段和 z 永远保持真实，逼 D 在左边写偏时去依赖目标。
 """
 
 
@@ -48,10 +51,33 @@ def group_kl(model, mean, logvar, h):
         return kl_divergence(model.posterior(mean, logvar), model.prior(h.float()))
 
 
-def losses(model, ids, visible, generator=None, robust=False):
+def drift_front(model, ids, visible, z, h, rate, segment, generator=None):
+    """有针对性的 robust：只弄乱每份"后写的那一段"（slot 0..L−g−1）的输入，模拟生成时写偏的前缀。
+
+    每份以概率 rate 被选中，把前 m 个词（m ~ U{1..L−g}）换成模型自己的采样（teacher forcing 下
+    一次前向，逐位置按 softmax 采样）。后半段、prompt、z 和 H 一律保持真实，预测目标仍是真实词：
+    左边写偏时，只有后半段和 z 能告诉 D 该往哪里写。
+    """
+    batch, parts, size = ids.shape[0], model.groups * model.parts, model.part_size
+    with torch.no_grad():
+        logits = model.decode(ids, visible, z, h).float()
+        samples = torch.multinomial(logits.softmax(-1).flatten(0, 1), 1, generator=generator)
+    samples = samples.view(batch, parts, size)
+    words = ids[:, model.prompt:].reshape(batch, parts, size)
+    hit = torch.rand(batch, parts, 1, device=ids.device, generator=generator) < rate
+    length = torch.randint(1, size - segment + 1, (batch, parts, 1), device=ids.device,
+                           generator=generator)
+    replace = hit & (torch.arange(size, device=ids.device) < length)
+    inputs = ids.clone()
+    inputs[:, model.prompt:] = torch.where(replace, samples, words).flatten(1)
+    return inputs
+
+
+def losses(model, ids, visible, generator=None, robust=False, drift=0.0, segment=1):
     """返回 (词 NLL [batch, groups·parts, L], KL [batch, groups], 后验 (均值, 对数方差), H)。
 
     robust 时 D 读弄乱的词和加噪的 z，目标仍是真实词；E 和后验始终读真实文本。
+    drift > 0 时只弄乱每份后写那一段的输入（见 drift_front）。
     """
     h = model.history(ids)
     mean, logvar = model.encode(ids, h)
@@ -59,6 +85,8 @@ def losses(model, ids, visible, generator=None, robust=False):
     inputs = ids
     if robust:
         inputs, z = corrupt(ids, z, model.prompt, model.part_size, model.token.num_embeddings)
+    if drift > 0:
+        inputs = drift_front(model, ids, visible, z.detach(), h.detach(), drift, segment, generator)
     logits = model.decode(inputs, visible, z, h)
     word_nll = F.cross_entropy(
         logits.float().flatten(0, 1), ids[:, model.prompt:].flatten(), reduction="none"
@@ -113,6 +141,8 @@ def evaluate(model, data, visible, args, device, autocast):
 def arm_name(args):
     window = f"w{args.window}" if args.window >= 0 else "wall"
     extra = "-robust" if args.robust else ""
+    if getattr(args, "drift_front", 0) > 0:
+        extra += f"-drift{args.drift_front:g}"
     tail = f"r{args.prior_rank}-z{args.read_z}-{window}-cap{args.capacity:g}{extra}-s{args.seed}"
     if args.schedule == "causal":
         return f"causal-{tail}"
@@ -154,6 +184,9 @@ def main():
     p.add_argument("--latent-dim", type=int, default=64)
     p.add_argument("--robust", action="store_true",
                    help="训练时把 D 的输入词和 z 弄乱（目标不变），见 stage3.window.train.corrupt")
+    p.add_argument("--drift-front", type=float, default=0.0,
+                   help="有针对性的 robust：每份以此概率把后写那一段的前 m 个输入词换成模型采样，"
+                        "后半段和 z 保持真实（见 drift_front；只用于 reverse 且 segment > 1）")
     p.add_argument("--kl-warmup", type=int, default=1000)
     p.add_argument("--data", type=Path, default=Path("data/prepared"))
     p.add_argument("--out", type=Path, default=Path("runs/three-level"))
@@ -186,6 +219,8 @@ def main():
         p.error("forward/reverse 需要 --stagger")
     if args.segment != 1 and args.schedule != "reverse":
         p.error("只有 reverse 使用 --segment")
+    if args.drift_front > 0 and (args.schedule != "reverse" or args.segment <= 1 or args.robust):
+        p.error("--drift-front 只用于 reverse 且 segment > 1，且不能和 --robust 同时用")
     run_dir = args.out / arm_name(args)
     if run_dir.exists() and any(run_dir.iterdir()):
         raise FileExistsError(f"必须使用新的实验目录：{run_dir}")
@@ -217,7 +252,8 @@ def main():
             ids = train.batch(train.random_starts(rng, args.batch_size)).to(device)
             beta = min(1.0, step / args.kl_warmup) if args.kl_warmup > 0 else 1.0
             with autocast():
-                word_nll, kl, _, _ = losses(model, ids, visible, robust=args.robust)
+                word_nll, kl, _, _ = losses(model, ids, visible, robust=args.robust,
+                                            drift=args.drift_front, segment=args.segment)
                 # 每组的批平均 KL 低于 parts·capacity 的部分不罚：z 至少装这么多，又不白装更多。
                 penalty = kl.mean(0).clamp(min=model.parts * args.capacity).mean()
                 loss = word_nll.mean() + beta * penalty / model.group_size
