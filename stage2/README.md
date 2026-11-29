@@ -4,7 +4,7 @@
 
 只改 attention mask 的对照实验表明，同样数量的依赖挪离衔接处后，信息代价降到原来的 1/20 以下，样本里的衔接处断裂基本消失。剩下的是排序代价（约 0.25 nat/词），集中在每块一个跳跃词上，扩大模型和加块级计划都没有降低它。
 
-想法的提出记录、推导和全部数字见 [docs/idea-reverse-staggered.md](docs/idea-reverse-staggered.md)，论文见 [paper/](paper/README.md)。
+想法的提出记录、推导和全部数字见 [docs/idea-reverse-staggered.md](docs/idea-reverse-staggered.md)，论文在仓库根目录的 [paper/](../paper/README.md)。
 
 ## 目录
 
@@ -17,7 +17,6 @@
 | `scripts/` | 批量运行脚本（`.bat`） |
 | `tests/` | 距离下界、采样轮次、计划码与重解码的测试 |
 | `docs/` | 想法记录与实验结果 |
-| `paper/` | 论文（LaTeX）、作图脚本和 arXiv 上传包 |
 
 ## 运行
 

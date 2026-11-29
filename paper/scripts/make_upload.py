@@ -5,12 +5,12 @@ style file, refs.bib and figures/*.tex into arxiv-upload/ (replacing it). It ref
 Windows/Unix paths in the copied files and a .bbl older than main.tex or refs.bib, and writes
 arxiv-upload.zip with paths relative to the folder.
 
-Compile first, keeping the intermediate files (from stage2/paper, in PowerShell):
+Compile first, keeping the intermediate files (from paper/, in PowerShell):
   $env:TECTONIC_CACHE_DIR = 'E:\\APP\\tectonic\\cache'
   & 'E:\\APP\\tectonic\\tectonic.exe' -X compile --outdir build --keep-intermediates main.tex
 
 Usage (from the repository root):
-  D:\\Code\\venv313\\Scripts\\python.exe stage2/paper/scripts/make_upload.py
+  D:\\Code\\venv313\\Scripts\\python.exe paper/scripts/make_upload.py
 """
 
 from pathlib import Path

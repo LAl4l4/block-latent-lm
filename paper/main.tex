@@ -56,6 +56,8 @@
 \newcommand{\brk}[1]{\textbf{\color{red!65!black}#1}}
 \newcommand{\dmin}{d_{\min}}
 \newcommand{\pos}[1]{\max\!\left(0,\,#1\right)}
+% Command-line option in typewriter type; -{}- keeps the two hyphens apart in every font.
+\newcommand{\opt}[1]{\texttt{-{}-#1}}
 
 \title{Write the Seam Last: Which Dependencies\\Should a Block-Parallel Decoder Drop?}
 \author{Qiran Li \\ Independent researcher}
@@ -66,12 +68,11 @@
 
 \begin{abstract}
 Block-parallel decoders speed up language-model generation by starting a block before the previous one is finished, so some dependencies between tokens must be dropped.
-Prior work asks how many dependencies a decoder can afford to drop; we ask which ones.
-Staggered pipelines write every block left to right and so drop the seam, the dependency between a block's first token and the token just before it.
-We show that reordering the tokens inside each block so that the seam is written last leaves both the parallelism and the number of dropped dependencies unchanged, yet moves every dropped dependency at least a block away.
-To measure what this buys, we train models that differ only in their attention mask, which separates the information a schedule loses from the cost of learning a non-left-to-right order.
-Moved away from the seam, the same dropped dependencies become more than $20\times$ cheaper, and the seam failure largely disappears from samples.
-What remains is an ordering cost concentrated at a single token per block, which neither scale nor a block-level plan removes in our experiments; this points to learnability, rather than lost information, as the next bottleneck for block-parallel decoding.
+Staggered pipelines that write each block left to right drop the seam, the dependency between a block's first token and the token just before it.
+We instead write the seam last, by reordering the tokens inside each block, and give two such orders that leave both the parallelism and the number of dropped dependencies unchanged, yet move every dropped dependency at least a block away.
+To measure what this buys, we train models that differ only in their attention mask and split each schedule's excess cross-entropy, for a given model and training budget, into the cost of learning its write order and the incremental cost of its restricted context.
+At 1.75 tokens per step, moving the dropped dependencies away from the seam makes the second cost more than $20\times$ smaller and, in our better schedule, largely removes the seam failure from samples; because the new order is harder to learn, the total excess cross-entropy falls by about a fifth.
+What remains is mostly ordering cost, which peaks at a single token per block and which neither scale nor a block-level plan removes in our experiments; this points to learnability, rather than lost information, as the next bottleneck for block-parallel decoding.
 \end{abstract}
 
 % ---------------------------------------------------------------------------
@@ -79,15 +80,17 @@ What remains is an ordering cost concentrated at a single token per block, which
 \label{sec:intro}
 
 Language models generate text one token per forward pass, so producing $n$ tokens takes $n$ sequential evaluations of the whole network.
-Each evaluation performs little computation per byte of weights it reads, which makes decoding bound by memory bandwidth rather than by arithmetic, and it is the length of this serial chain that sets the time needed to produce a long response~\citep{leviathan2023speculative,chen2023speculative}.
+In the common low-batch setting, each evaluation performs little computation per byte of weights it reads, which makes token-by-token decoding bound by memory bandwidth rather than by arithmetic, so the length of this serial chain largely sets the time needed to produce a long response~\citep{leviathan2023speculative,chen2023speculative}.
 A natural way to cut latency is therefore to emit several tokens per serial step.
-Block diffusion~\citep{arriola2025block}, line- and block-parallel language models~\citep{li2026lclm,zhang2026latlm,he2026psf} and pipelined image and video generators~\citep{he2025zipar,ye2025diagonal} all do so, and all pay for it in the same way: tokens produced in the same step cannot condition on each other, so some dependencies between tokens are lost.
+Block diffusion~\citep{arriola2025block}, line- and block-parallel language models~\citep{li2026lclm,zhang2026latlm,he2026psf} and pipelined image and video generators~\citep{he2025zipar,ye2025diagonal} all do so, and all pay for it in a similar way: tokens sampled in the same step, given their shared context, cannot condition on each other's newly sampled values, so some dependencies between tokens are lost or, in iterative decoders, recovered only in later steps.
 
-Most work on parallel decoding accordingly asks how many dependencies a decoder can drop before quality suffers.
-This paper asks which ones it should drop, and finds that the answer matters more than the count.
-A common way to keep many tokens in flight is the staggered, or wavefront, pipeline, in which block $t$ starts a fixed number of steps after block $t-1$ and the two then advance together.
-Every staggered pipeline we know of writes each block left to right, so the first token of block $t$ is written before the end of block $t-1$ exists, and the dependency it loses is the adjacent one, usually the strongest in the sequence~\citep{wang2025par,li2025refusion}.
-Several of these systems identify this \emph{seam} as their main source of quality loss~\citep{he2025zipar,li2026lclm,zhang2026latlm,he2026psf}, and each of their remedies gives something up (Table~\ref{tab:remedies}): waiting for the previous block's tail costs parallelism, repairing the seam afterwards costs extra passes, and letting a block read ahead into the next gives up block-by-block commitment.
+Which dependencies a parallel decoder drops can matter as much as how many.
+Because adjacent tokens are usually the most strongly dependent~\citep{lin2017critical,li2026lclm}, interleaved bidirectional decoding generates the two ends of a sentence together instead of neighbouring tokens~\citep{zhang2020interleaved}, parallel image generators decode distant regions together while keeping adjacent tokens sequential~\citep{wang2025par,he2025zipar}, and ReFusion decodes slots of text in parallel while keeping the tokens inside each slot autoregressive~\citep{li2025refusion}.
+A common way to keep many blocks of text in flight is the staggered, or wavefront, pipeline, in which block $t$ starts a fixed number of steps after block $t-1$ and the two then advance together, so that the order inside each block decides which dependencies are dropped.
+The line- and block-parallel language models above write each line or block left to right~\citep{li2026lclm,zhang2026latlm,he2026psf}, so the first token of block $t$ is written before the end of block $t-1$ exists, and the dependency it loses is the adjacent one.
+LCLM identifies this \emph{seam} as its main source of quality loss~\citep{li2026lclm}, LatLM locates the cost of its own staggered schedule mainly at the start of each line~\citep{zhang2026latlm}, and in the ablations of Predictive-State Flows the first token of each block is by far the least natural one in samples once the boundary repair is removed~\citep{he2026psf}.
+The remedies proposed so far each give something up (Table~\ref{tab:remedies}): delaying or deferring a block's head lowers parallelism, letting a block read ahead into the next means that it is no longer written from the past alone, and the diffusion pipelines that overlap blocks keep tokens provisional until refinement or verification confirms them.
+This paper asks which dependencies a staggered pipeline should drop at a fixed parallelism, and finds that, with the count fixed, the answer largely decides what the dropped dependencies cost.
 
 \begin{figure}[t]
   \centering
@@ -102,44 +105,45 @@ Several of these systems identify this \emph{seam} as their main source of quali
 \end{figure}
 
 We propose a remedy that gives up none of these: \textbf{write the seam last}.
-If the tokens inside each block are ordered so that a block's head is written after its predecessor's tail, the seam token can read that tail whatever else the schedule does, and because only the order inside a block changes, the parallelism stays the same, no passes are added and nothing reads ahead.
+If the tokens inside each block are ordered so that a block's head is written after its predecessor's tail, the seam token can read that tail whatever else the schedule does, and because only the order inside a block changes, the parallelism stays the same, every token is written once and never revised, and nothing reads ahead.
 We study two schedules built on this rule (Figure~\ref{fig:teaser}, top).
 \rev writes each block from its last token to its first, while \sfill writes the right half of a block first and fills in the left half one stagger later, once both of its neighbours exist.
 At the same stagger, both drop exactly as many token pairs as forward staggering, yet every pair they drop is at least a block apart.
 
 Whether this helps is not obvious, because reordering a block changes two things at once: it drops different pairs, and it asks the model to learn a non-left-to-right order.
 The chain rule guarantees that the second change loses no information, but a finite model may still find the new order harder to learn.
-We separate the two effects with a \emph{mask-only} testbed, in which models differ only in their attention mask, and split each schedule's excess cross-entropy into an \emph{information cost} and an \emph{ordering cost}.
-The split gives a clear answer (Figure~\ref{fig:teaser}, bottom).
-Moved away from the seam, the same dropped pairs become more than twenty times cheaper, and in samples the seam token goes from by far the least natural token of a block to about as natural as in causal text.
-What \sfill still pays is almost entirely ordering cost, concentrated at the one token per block that must be predicted ahead of everything it can see, and in our experiments neither longer training, a larger model, more data nor a block-level plan removes it.
+We separate the two effects empirically with a \emph{mask-only} testbed, in which models differ only in their attention mask, and split each schedule's excess cross-entropy into an \emph{ordering cost}, measured by the same write order without staggering, and an \emph{information cost}, the incremental cost of restricting the visible context once the order is fixed.
+Both are estimates for a given model and training budget rather than exact entropies, but the split gives a clear answer (Figure~\ref{fig:teaser}, bottom).
+At 1.75 tokens per step, moving the dropped pairs away from the seam while keeping their number fixed makes their information cost more than twenty times smaller, and in samples the seam token goes from by far the least natural token of a block to about as natural as in causal text.
+Because the reordered blocks are harder to learn, the total excess cross-entropy falls by less, by about a fifth for the best reordered schedule at each of the two speeds we compare.
+What \sfill still pays is almost entirely ordering cost, which peaks at the one token per block that must be predicted ahead of everything it can see, and in our experiments neither longer training, a larger model, more data nor a block-level plan removes it.
 
 \paragraph{Scope.}
-We study decoders that commit tokens without verification, such as block-latent and block-diffusion pipelines.
-Draft-and-verify methods such as speculative decoding~\citep{leviathan2023speculative,chen2023speculative} keep the causal distribution and answer a different question, so the two lines of work are complementary.
+We study decoders that commit each token once, without verification or later revision, as the line- and block-parallel language models above do.
+Verification-based methods such as speculative decoding~\citep{leviathan2023speculative,chen2023speculative} instead preserve the target model's sampling distribution or its greedy output, depending on the algorithm, and so answer a different question; the two lines of work are complementary.
 Our experiments are small and controlled by design: TinyStories~\citep{eldan2023tinystories}, models of 7.2M and 31.5M parameters, and parallelism counted in serial steps, a hardware-independent quantity, rather than in wall-clock time (\S\ref{sec:limitations}).
 
 \begin{table}[t]
   \centering
-  \caption{How block pipelines handle the seam. ``Causal'': no token reads a later block, so each block can be committed once written. Representative examples: waiting for the tail~\citep{zhang2026latlm}, reading ahead~\citep{he2026psf} and repairing afterwards~\citep{tsou2026tecop,tian2026flowblock,ren2026asynclane}.}
+  \caption{How block pipelines handle the seam, relative to forward staggering at the same stagger. ``Past only'': no token reads a later block; ``Final once written'': a token is never revised after it is written. Examples: LatLM defers uncertain tokens or starts a line once its predecessor is a few tokens ahead~\citep{zhang2026latlm}; Predictive-State Flows reads ahead with landing targets~\citep{he2026psf}; the diffusion pipelines TeCoP, FlowBlock and AsyncLane refine or verify~\citep{tsou2026tecop,tian2026flowblock,ren2026asynclane}. These also differ in model class and in their confidence-based order inside a block, so their row records how they treat unfinished context rather than comparing cost.}
   \label{tab:remedies}
   \small
-  \begin{tabular}{lccc>{\raggedright\arraybackslash}p{4.6cm}}
+  \begin{tabular}{lccc>{\raggedright\arraybackslash}p{4.4cm}}
     \toprule
-    Remedy & \makecell{Keeps\\parallelism} & Causal & \makecell{No extra\\passes} & Remaining cost \\
+    Remedy & Parallelism & \makecell{Past\\only} & \makecell{Final once\\written} & Remaining cost \\
     \midrule
-    Wait for the tail & $\times$ & \checkmark & \checkmark & Fewer tokens per step \\
-    Read ahead & \checkmark & $\times$ & \checkmark & Blind heads; one block of lookahead \\
-    Repair afterwards & \checkmark & varies & $\times$ & Refinement or verification passes \\
-    \textbf{Write the seam last} (ours) & \checkmark & \checkmark & \checkmark & Ordering cost at one jump token per block \\
+    Delay or defer the head & Lower & \checkmark & \checkmark & Fewer tokens per step \\
+    Read ahead & Same & $\times$ & \checkmark & Blind heads; one block of lookahead \\
+    Refine or verify & Adaptive & varies & $\times$ & Commitment waits for confidence, verification or refinement \\
+    \textbf{Write the seam last} (ours) & Same & \checkmark & \checkmark & Ordering cost, peaking at one jump token per block \\
     \bottomrule
   \end{tabular}
 \end{table}
 
 \paragraph{Contributions.}
 \begin{enumerate}
-  \item \textbf{Which dependencies, not how many.} A write-order rule for block pipelines that provably keeps the number of dropped pairs while every pair it drops is at least a block apart (Proposition~\ref{prop:distance}), and controlled evidence that, with the count fixed, the distance of the dropped pairs determines their cost, both in likelihood (\S\ref{sec:study}) and in samples (\S\ref{sec:samples}).
-  \item \textbf{An information--ordering decomposition} for any decoder whose dependency pattern is an attention mask. It shows that what writing the seam last still pays is learnability rather than lost information, locates that cost at a single jump token per block (\S\ref{sec:price}), and explains why one-sided breaks, including those of read-ahead schemes, are far milder in samples than seams (\S\ref{sec:samples}).
+  \item \textbf{Which dependencies a staggered pipeline drops.} A write-order rule for staggered block pipelines and two schedules built on it that provably keep the parallelism and the number of dropped pairs while every pair they drop is at least a block apart (Proposition~\ref{prop:distance}), together with controlled evidence that, with the count fixed, moving the dropped pairs away from the seam makes their information cost far smaller (\S\ref{sec:study}) and, for \sfill, removes most of the seam failure from samples (\S\ref{sec:samples}).
+  \item \textbf{An empirical information--ordering decomposition} for any decoder whose dependency pattern is an attention mask, for a given model and training budget. It shows that what writing the seam last still pays is mostly the cost of learning its order rather than of the context it gives up, and that this cost peaks at a single jump token per block (\S\ref{sec:price}); in samples, the same view explains why one-sided breaks, including those of read-ahead schemes, are far milder than seams (\S\ref{sec:samples}).
 \end{enumerate}
 
 % ---------------------------------------------------------------------------
@@ -168,9 +172,9 @@ We count serial model evaluations rather than wall-clock time, which depends on 
 
 \paragraph{Baselines.}
 The causal model (\causal) writes one token per step, $\tau(t,j)=Lt+j$, and forward staggering (\fwd) starts block $t$ at step $st$ and writes it left to right, $\tau(t,j)=st+j$.
-Two further baselines come from block-latent pipelines.
-\delayed lets block $t$ read only blocks up to $t-2$ and its own prefix, which is the condition of one-block-delayed feedback, at the parallelism of $s=8$.
-\landing, after Predictive-State Flows~\citep{he2026psf}, starts all blocks together and writes them left to right, but lets every token after the first in block $t$ also read the first token of block $t+1$; it is the one non-causal schedule we study.
+Two further baselines mimic pipelines that condition each block on a block-level state.
+\delayed lets block $t$ read only blocks up to $t-2$ and its own prefix, at the parallelism of $s=8$; it models a pipeline, which we construct for comparison, whose state for block $t$ is formed while block $t-1$ is still being written, so that generated text reaches the states one block late.
+\landing, after the landing targets of Predictive-State Flows~\citep{he2026psf}, starts all blocks together and writes them left to right, but lets every token after the first in block $t$ also read the first token of block $t+1$; it reproduces this token-level visibility pattern without PSF's predictive states and realization codes, and it is the one non-causal schedule we study.
 
 % ---------------------------------------------------------------------------
 \section{Writing the seam last}
@@ -219,15 +223,19 @@ Reordering a block cannot by itself lose information, because every write order 
 By the chain rule, $\sum_i H\big(x_{\pi(i)}\mid \text{context},x_{\pi(<i)}\big)=H(\text{block}\mid\text{context})$ for any permutation $\pi$ of a block's slots.
 \end{remark}
 
-An order-only schedule therefore carries exactly the information of the causal model, and any excess cross-entropy it shows is the cost of learning a non-left-to-right factorisation with a given model and budget; only dropped pairs remove information.
-This yields a decomposition of the excess cross-entropy $\Delta$ of a reversed schedule over the causal model,
+An order-only schedule therefore has access to exactly the information of the causal model, and any excess cross-entropy it shows is the cost of learning a non-left-to-right factorisation with a given model and budget; with exact conditionals, only dropped pairs would raise the cross-entropy.
+Finite models are known to pay such costs: sufficiently large language models trained to predict the previous token reach a slightly but consistently higher loss than the same models trained to predict the next one~\citep{papadopoulos2024arrows}, and changing only the reveal order of an order-agnostic diffusion language model shifts its likelihood of the same text by up to half a nat per token~\citep{yao2026orderagnostic}.
+This motivates an empirical decomposition of the excess cross-entropy $\Delta$ of a reversed schedule over the causal model,
 \begin{equation}
   \Delta(\Rsg{s}{g}) \;=\; \underbrace{\Delta(\Rsg{L}{g})}_{\text{ordering cost}} \;+\; \underbrace{\Delta(\Rsg{s}{g})-\Delta(\Rsg{L}{g})}_{\text{information cost}} ,
   \label{eq:decomp}
 \end{equation}
 in which the first term is measured by training the order-only version of the same schedule.
-Forward staggering keeps the natural order, so all of its cost is information cost.
-Both terms are estimates for a given model family and training budget rather than exact entropies, and the decomposition applies to any decoder whose dependency pattern can be written as an attention mask.
+The second term is the incremental cost of restricting the visible context once the write order inside a block is fixed.
+We call it the information cost because, with exact conditionals, it would equal the information that the dropped pairs remove; for finite models, however, both terms are differences between separately trained models, so each can also contain differences in fit and optimisation that a shared architecture and training budget need not cancel.
+Equation~\eqref{eq:decomp} is therefore an empirical decomposition for a given model family and training budget, not a separation of exact entropies.
+Forward staggering keeps the natural order, so its ordering term is zero by construction and its whole excess appears in the second term.
+The decomposition applies to any decoder whose dependency pattern can be written as an attention mask.
 
 % ---------------------------------------------------------------------------
 \section{Which pairs are dropped matters more than how many}
@@ -262,11 +270,12 @@ We report cross-entropy (CE, in nats per token) on 4096 fixed development window
   \end{tabular}
 \end{table}
 
-\paragraph{Distance, not count, sets the information cost.}
-\fwd and \rev drop the same 216 pairs per window and differ only in where those pairs lie: within eight tokens of each other under \fwd, and at least 24 tokens apart under \rev.
-That difference alone makes the information cost more than twenty times smaller (Table~\ref{tab:main}), and \sfill, whose dropped pairs are at least 17 tokens apart, behaves in the same way.
+\paragraph{With the count fixed, distance sets the information cost.}
+\fwd and \rev drop the same number of pairs, 216 per window, but within eight tokens of each other under \fwd and at least 24 tokens apart under \rev.
+Once the cost of each write order is subtracted, moving the pairs apart makes the information cost more than twenty times smaller (Table~\ref{tab:main}), and \sfill, whose dropped pairs are at least 17 tokens apart, behaves in the same way.
+The total cost falls far less, by about a fifth for \sfill, because the reversed orders pay an ordering cost that \fwd does not.
 The effect is not specific to moderate parallelism.
-With all blocks started together, \fwd and \rev each drop 2856 pairs, and pushing the closest one from distance 1 to distance 16 cuts the information cost almost fourfold.
+With all blocks started together, \fwd and \rev each drop 2856 pairs, and pushing the closest one from distance 1 to distance 16 cuts the information cost almost fourfold and the total cost by about a fifth.
 
 \paragraph{Writing the seam last gives the best causal schedule at both speeds.}
 At 1.75 tokens per step \sfill has the lowest cost of all schedules, clearly ahead of \fwd and far ahead of \delayed, and at full parallelism \rev beats not only \fwd but also the non-causal \landing; the ranking holds in each of the three seeds.
@@ -291,7 +300,7 @@ Segment reversal pays off only with two segments: shorter segments add jump toke
 The best schedules we tested therefore form a single front, \sfill at 1.75 tokens per step and \rev beyond it, although above 1.75 tokens per step the advantage is so far established in likelihood rather than in samples (\S\ref{sec:samples}).
 
 % ---------------------------------------------------------------------------
-\section{The price: one jump token per block}
+\section{The price peaks at one jump token per block}
 \label{sec:price}
 
 \begin{figure}[t]
@@ -301,17 +310,18 @@ The best schedules we tested therefore form a single front, \sfill at 1.75 token
   \label{fig:slots}
 \end{figure}
 
-\paragraph{The cost moves from the seam to the jump token.}
+\paragraph{The peak moves from the seam to the jump token.}
 Figure~\ref{fig:slots} shows where each schedule pays.
 \fwd stays close to the causal model everywhere except at the seam, where the token's cross-entropy is more than two and a half times the causal value.
 The reversed schedules show no seam spike, because the seam token is written with the previous block's tail in view.
-Their cost appears instead at the token that is written first and predicted furthest ahead, which is the block's tail under \rev and the jump token under \sfill.
+Their cost peaks instead at the token that is written first and predicted furthest ahead, which is the block's tail under \rev and the jump token under \sfill, and it decays over the tokens written after that one.
 The left half that \sfill fills in afterwards even falls below the causal model, since each of its tokens is written with both neighbours known.
 
 \paragraph{The terms do not cancel.}
-If the model learned every conditional exactly, the jump token's loss and the infilled half's gain would cancel (Remark~\ref{rem:chain}).
-They do not: even after four times longer training, the infilled half recovers only about two fifths of what the right half loses (Appendix~\ref{app:scaling}).
-Predicting a token far ahead and infilling between two fixed contexts are harder conditionals to learn than next-token prediction, which is consistent with evidence that masked diffusion models, having to learn many orders, train on harder subproblems than left-to-right models~\citep{kim2025trainworst}.
+If the model learned every conditional exactly, the extra loss of the right half, led by the jump token, and the infilled half's gain would cancel (Remark~\ref{rem:chain}).
+They do not: even after four times longer training, the infilled half recovers only about two fifths of what the right half loses, and the rest of the right half loses almost as much as the jump token itself (Appendix~\ref{app:scaling}).
+In our models, predicting a token far ahead and infilling between two fixed contexts are thus harder conditionals to learn than next-token prediction.
+This observation is in line with \citet{kim2025trainworst}, who show that masked diffusion models can face computationally hard conditionals in constructed settings and find order-dependent difficulty on text, and with the order-dependent likelihoods that \citet{yao2026orderagnostic} reports for an order-agnostic diffusion language model, but these results do not by themselves imply that our residual cannot be removed by further training or larger models.
 
 \begin{table}[t]
   \centering
@@ -395,21 +405,26 @@ Since reordering and reading ahead are orthogonal, the two could be combined.
 
 \paragraph{Staggered and parallel generation.}
 Starting the next unit before the current one is finished is an old idea, from wavefront parallel processing in HEVC~\citep{sullivan2012hevc} to row-staggered and region-parallel image generation~\citep{he2025zipar,wang2025par}, diagonal video decoding~\citep{ye2025diagonal}, MusicGen's codebook delays~\citep{copet2023musicgen}, depth staggering~\citep{cutler2025stagformer} and concurrent generators over a shared cache~\citep{rodionov2025hogwild}.
-In text, LCLM interleaves staggered lines~\citep{li2026lclm}, LatLM locates the cost at each line's first token and mitigates it by waiting or deferring commitment~\citep{zhang2026latlm}, and Predictive-State Flows repairs block boundaries with non-causal landing targets~\citep{he2026psf}.
-Block diffusion pipelines overlap blocks and repair seams by refinement, temporary context or verification~\citep{arriola2025block,tsou2026tecop,tian2026flowblock,jin2026multibd,ren2026asynclane,chavan2026lafa}.
-All of these write tokens left to right within a unit; Table~\ref{tab:remedies} contrasts their remedies, and Appendix~\ref{app:related} compares the closest work in detail.
+In text, LCLM interleaves staggered lines~\citep{li2026lclm}, LatLM locates the cost at each line's first token and mitigates it by waiting or deferring commitment~\citep{zhang2026latlm}, and Predictive-State Flows decodes blocks in parallel and repairs their boundaries with landing targets, which let a block read the first token of the next one~\citep{he2026psf}; all three write left to right within a line or block.
+Block diffusion~\citep{arriola2025block} generates blocks one after another and denoises the tokens inside a block in parallel, and Large Flow Language Models generate each block jointly by flow matching, conditioned on the finished prefix~\citep{chavan2026lafa}; neither overlaps blocks.
+Diffusion pipelines that do overlap blocks start decoding a block before its predecessor is final and denoise the tokens inside a block in parallel rather than left to right; they handle the unfinished context with tentative drafts and verification~\citep{tsou2026tecop}, token editing~\citep{tian2026flowblock}, iterative refinement of all active blocks~\citep{jin2026multibd} or a separate refinement lane~\citep{ren2026asynclane}.
+Table~\ref{tab:remedies} contrasts these remedies, and Appendix~\ref{app:related} compares the closest work in detail.
 
 \paragraph{Generation order.}
-That dependency decays with distance has motivated parallel decoding of distant regions~\citep{wang2025par,he2025zipar} and serialising adjacent tokens~\citep{li2025refusion}, and total correlation explains parallel-decoding error~\citep{zhang2026generation}.
+Statistical dependence in natural text decays with distance~\citep{lin2017critical}, and language models use nearby context far more precisely than distant context~\citep{khandelwal2018sharp}.
+Locality of this kind has motivated generating the two ends of a sequence together instead of neighbouring tokens~\citep{zhang2020interleaved}, parallel decoding of distant image regions~\citep{wang2025par,he2025zipar} and keeping adjacent tokens sequential inside parallel slots~\citep{li2025refusion}; for exact conditionals, the forward-KL error of decoding tokens in parallel equals their conditional total correlation, whereas the reverse KL, which governs incoherent samples, can be unbounded~\citep{zhang2026generation}.
+Writing the seam last applies the same preference to staggered block pipelines, where it is the order inside each block, at a fixed stagger and a fixed number of dropped pairs, that decides which pairs are dropped.
 Order also matters for learning, even though the chain rule holds for any order.
-Reversing the source sentence eased LSTM sequence-to-sequence learning by bringing dependent words close together~\citep{sutskever2014seq2seq}, the order of inputs and outputs changes what a model learns~\citep{vinyals2016order}, any-order autoregressive models improve when trained on fewer orders~\citep{shih2022aoarm}, masked diffusion models train on provably harder subproblems than left-to-right models~\citep{kim2025trainworst}, and block diffusion models prefer left-to-right unmasking~\citep{hou2026rethinking}.
-Writing the seam last uses order the other way round: it accepts a harder order to keep the strongest dependency, and our decomposition measures the price of that order separately from the information it keeps.
+Reversing the source sentence eased LSTM sequence-to-sequence learning by bringing dependent words close together~\citep{sutskever2014seq2seq}, the order of inputs and outputs changes what a model learns~\citep{vinyals2016order}, and language models predict the next token slightly better than the previous one~\citep{papadopoulos2024arrows}.
+Any-order autoregressive models train better when redundant factorisations of the same distribution are removed and the conditionals used at inference are emphasised~\citep{shih2022aoarm}; masked diffusion models can face computationally hard conditionals, as shown in constructed settings, with empirical evidence of order-dependent difficulty on text~\citep{kim2025trainworst}; and the block diffusion models studied by \citet{hou2026rethinking} tend to prefer left-to-right unmasking.
+Writing the seam last uses order the other way round: it accepts a harder order to keep the strongest dependency, and our decomposition estimates the price of that order separately from the cost of the context it gives up.
 Our measurement device is XLNet's two-stream attention~\citep{yang2019xlnet}.
 Arbitrary-order generation~\citep{pannatier2024sigma}, fill-in-the-middle training~\citep{bavarian2022fim}, within-block right-to-left baselines~\citep{yao2026orderagnostic} and bidirectional generation towards the middle~\citep{zhou2019bothsides,zhou2019sbnmt,zhang2020interleaved,nguyen2023meet} are related orders, and our meet-in-the-middle baseline (Appendix~\ref{app:meet}) is a causal, block-level adaptation of the last.
 
-\paragraph{Exact and approximate parallel decoding.}
-Semi-autoregressive translation generates adjacent tokens at once~\citep{wang2018semi}, dropping exactly the dependencies that writing the seam last keeps, and non-autoregressive translation drops all of them~\citep{gu2018nat}.
-Draft-and-verify methods keep the causal distribution, exactly or approximately: blockwise parallel decoding~\citep{stern2018blockwise}, speculative decoding~\citep{leviathan2023speculative,chen2023speculative}, EAGLE~\citep{li2024eagle}, lookahead decoding~\citep{fu2024lookahead} and multi-token prediction~\citep{gloeckle2024mtp}.
+\paragraph{Semi-autoregressive, non-autoregressive and verified decoding.}
+Semi-autoregressive translation generates groups of adjacent tokens at once~\citep{wang2018semi}, dropping the adjacent dependencies that writing the seam last keeps.
+Non-autoregressive translation predicts all target tokens independently given the source and latent fertilities~\citep{gu2018nat}, so no target token conditions directly on another, although the shared conditioning still couples them.
+Verification-based methods can preserve the target model's sampling distribution or its greedy output, depending on the algorithm: speculative decoding and sampling~\citep{leviathan2023speculative,chen2023speculative} and EAGLE~\citep{li2024eagle} preserve the sampling distribution, lookahead decoding~\citep{fu2024lookahead} has greedy and distribution-preserving sampling variants, blockwise parallel decoding~\citep{stern2018blockwise} reproduces greedy decoding in its basic form, and multi-token prediction~\citep{gloeckle2024mtp} is a training objective whose extra heads can provide proposals for self-speculative decoding.
 Writing the seam last targets decoders that commit tokens without verification.
 
 % ---------------------------------------------------------------------------
@@ -418,8 +433,9 @@ Writing the seam last targets decoders that commit tokens without verification.
 
 \begin{itemize}
   \item \textbf{Scale and seeds.} The study uses TinyStories and models of 7.2M--31.5M parameters. The main comparison uses three seeds; most ablations use one, including the stagger sweep, meet-in-the-middle, scaling, plans, refinement and the samples. Whether much larger models remove the ordering cost remains open.
+  \item \textbf{An empirical decomposition.} Both terms of~\eqref{eq:decomp} are differences between separately trained finite models, so they can contain differences in fit and optimisation as well as in information; we read them as a split for one model family and training budget, not as exact entropies.
   \item \textbf{The ordering cost remains.} Writing the seam last pays about 0.23--0.27 nats/token relative to a causal model, and about 0.65--0.8 judge nats in samples, in every setting we sampled. Our tests of plans, refinement and causal-mask mixing are narrow and do not rule out other remedies.
-  \item \textbf{High parallelism.} The advantage of \rev above 1.75 tokens per step is shown in likelihood, not in samples. We ran no temperature sweep and no comparison with LatLM-style waiting.
+  \item \textbf{High parallelism.} The advantage of \rev above 1.75 tokens per step is shown in likelihood, not in samples. We ran no temperature sweep and no comparison with LatLM-style waiting or deferral.
   \item \textbf{Practicality.} Reversed order emits text a block at a time, which delays the first readable token. The schedules need training, and tokens per step is not wall-clock speed.
 \end{itemize}
 
@@ -427,8 +443,8 @@ Writing the seam last targets decoders that commit tokens without verification.
 \section{Conclusion}
 
 A parallel decoder cannot keep every dependency, but it can choose which ones to give up, and staggered pipelines that write each block left to right give up the worst one, the seam.
-Writing the seam last keeps the parallelism, stays causal and moves every dropped dependency at least a block away; with the number of dropped pairs fixed, that move alone makes them more than twenty times cheaper and removes the seam failure from samples.
-What remains is an ordering cost at one jump token per block, which the tokens written around it only partly repair.
+Writing the seam last keeps the parallelism and stays causal, and in the two orders we study it moves every dropped dependency at least a block away; with the number of dropped pairs fixed, that move makes their information cost more than twenty times smaller in our decomposition and, under \sfill, removes most of the seam failure from samples, while the total excess cross-entropy falls by about a fifth.
+What remains is an ordering cost that peaks at one jump token per block and that the tokens written around it only partly repair.
 For designers of block-parallel decoders, the lesson is to choose the write order so that the dependencies a schedule must drop are the distant ones, and to measure the ordering cost separately, because it reflects learnability rather than information and is the cost that larger models, continuous block latents or read-ahead would have to remove.
 
 % ---------------------------------------------------------------------------
@@ -439,8 +455,8 @@ The author directed this work and checked all results, and the distance bounds a
 The author takes full responsibility for the content of this paper, including text, claims and artifacts produced with the aid of generative AI.
 
 \subsection*{Reproducibility statement}
-The schedules, the two-stream and plan-conditioned models, the sample evaluation and the exhaustive tests of Propositions~\ref{prop:general} and~\ref{prop:meet} are implemented in a single code base.
-Appendix~\ref{app:details} lists the architecture, data, optimiser and evaluation protocol, and Appendix~\ref{app:proofs} the verified properties.
+The schedules and their visibility masks, the two-stream and plan-conditioned models, training, the sample evaluation and the exhaustive tests of Propositions~\ref{prop:general} and~\ref{prop:meet} are implemented in a single code base, available at \url{https://github.com/LAl4l4/block-latent-lm} (directory \texttt{stage2/}, with shared modules in \texttt{common/} and data preparation in \texttt{data\_prep/}).
+Appendix~\ref{app:details} lists the architecture, data, optimiser and evaluation protocol together with the commands and settings behind every reported result, and Appendix~\ref{app:proofs} lists the verified properties.
 
 \bibliography{refs}
 \bibliographystyle{iclr2027_conference}
@@ -540,6 +556,38 @@ All arms use AdamW ($\beta=(0.9,0.95)$, weight decay 0.1), a peak learning rate 
 \paragraph{Evaluation.}
 CE is measured on 4096 fixed development windows and restricted to steady-state blocks $t\ge2$, because blocks 0 and 1 still read the prompt as their predecessor.
 Samples use 512 development prompts, temperature $T=1$ and the same sampling seed for every schedule; the judge is a causal model trained with a different seed (or, in Appendix~\ref{app:samples}, at a different size or length), so that judge and judged are always trained independently.
+
+\paragraph{Commands and run settings.}
+All commands run from the root of the code repository.
+The data are downloaded and checked against their SHA-256 hashes by \texttt{python -m data\_prep.download} and prepared by \texttt{python -m data\_prep.prepare}, whose defaults select the 100k training stories with seed 42 and fit a byte-level BPE tokenizer of 8192 tokens; the 219M-token set adds \opt{train-count 1000000} and reuses that tokenizer through \opt{tokenizer}.
+Every mask-only model is trained by \texttt{python -m stage2.mask.train} with the schedule flags of Table~\ref{tab:flags}; the defaults are the base model, the window of \S\ref{sec:study}, 5000 steps and seed 42.
+The wide model adds \opt{dim 512} \opt{layers 8} \opt{heads 8} \opt{ff-dim 1536}, the longer runs \opt{steps 20000}, the 219M-token runs \opt{data} with the larger set, the other seeds \opt{seed 43} and \opt{seed 44}, causal-mask mixing \opt{mix-causal} $p$, and the models of Appendix~\ref{app:refine} \opt{refine}.
+Plan-conditioned models are trained by \texttt{python -m stage2.plan.train} with the same schedule flags, whose defaults are $K=4$ codes of $V=16$ values.
+\texttt{python -m stage2.mask.summarize} collects the steady-state and per-slot CE of a set of runs; \texttt{python -m stage2.mask.sample\_eval} samples 512 development prompts at $T=1$ with sampling seed 2042 and scores the samples with the judge given by \opt{judge}; and \texttt{python -m stage2.mask.examples} writes the samples and flagged-token shares of Appendix~\ref{app:examples}.
+\texttt{python -m pytest stage2/tests} runs the tests of Appendix~\ref{app:proofs}.
+The caption of each table states the model, number of steps and seeds of the runs it reports.
+
+\begin{table}[h]
+  \centering
+  \caption{Schedule flags of \texttt{python -m stage2.mask.train}. Order-only versions use the stagger $s=16=L$.}
+  \label{tab:flags}
+  \small
+  \begin{tabular}{ll}
+    \toprule
+    Schedule & Flags \\
+    \midrule
+    \causal                        & \opt{schedule causal} \\
+    \fwd, $\Fs{s}$                 & \opt{schedule forward} \opt{stagger} $s$ \\
+    \rev, $\Rsg{s}{1}$             & \opt{schedule reverse} \opt{stagger} $s$ \\
+    \sfill, $\Rsg{8}{8}$           & \opt{schedule reverse} \opt{stagger 8} \opt{segment 8} \\
+    $\Rsg{s}{g}$                   & \opt{schedule reverse} \opt{stagger} $s$ \opt{segment} $g$ \\
+    \delayed                       & \opt{schedule delayed} \\
+    \landing                       & \opt{schedule landing} \\
+    \meet{d}                       & \opt{schedule meet} \opt{stagger} $d$ \\
+    \alt{d}                        & \opt{schedule alternate} \opt{stagger} $d$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
 
 \paragraph{Per-slot cross-entropy.}
 \label{app:slots}
@@ -678,7 +726,7 @@ The smaller cost of about 0.13 on the forward blocks is plausibly the price of o
 
 The same lens accounts for every schedule we tested (Tables~\ref{tab:main} and~\ref{tab:meet}; pair counts per window from the visibility masks).
 \begin{itemize}
-  \item At $s=8$, \fwd, \rev and \sfill drop the same 216 pairs, at distance 1--8, 24 or more, and 17 or more, and their information costs are 0.350, 0.016 and 0.012.
+  \item At $s=8$, \fwd, \rev and \sfill each drop 216 pairs, at distance 1--8, 24 or more, and 17 or more, and their information costs are 0.350, 0.016 and 0.012.
   \item At $s=0$, \fwd and \rev drop 2856 pairs each. The cost is 0.570 when the closest dropped pair is adjacent and 0.466 when it is 16 tokens apart.
   \item \delayed drops all 1536 pairs between adjacent blocks, including the adjacent ones, and costs 0.508.
   \item \landing keeps the tail, because every token after a block's head reads the next block's head, but it blinds the head, which is written at step~0 with only the prompt in view. Its first-token CE is 5.83, against 1.46 for its last token.
@@ -746,7 +794,7 @@ Where the count is fixed, a larger closest distance means a lower cost; across s
 \end{table}
 
 \paragraph{Training length.}
-Over four times more training (Table~\ref{tab:long}), the cost of \fwd stays at about 0.35, because it is information loss, which training does not recover.
+Over four times more training (Table~\ref{tab:long}), the cost of \fwd stays at about 0.35, as expected if it is mostly information loss, which training cannot recover.
 The ordering cost of \sfill shrinks only slowly, by about 9\% from 0.247 to 0.226, while causal CE falls by 0.29.
 Because one cost is flat and the other decreases, the advantage of \sfill over \fwd grows from 0.085 to 0.109.
 
@@ -785,10 +833,11 @@ Infilling is a conditional that needs its own training signal.
 \subsection{A discrete block-level plan}
 \label{sec:latent}
 
-The ordering cost is concentrated in conditionals that have to guess ahead: the first-written token of a block under \rev, the half-block jump under \sfill, and the tail of a reversed block under meet-in-the-middle.
+The ordering cost peaks at conditionals that have to guess ahead: the first-written token of a block under \rev, the half-block jump under \sfill, and the tail of a reversed block under meet-in-the-middle.
 A token-level model has no block-level plan to rely on in any of these cases.
-In block-latent language models~\citep{shao2025calm,he2026psf,li2026lclm}, each block has a latent that encodes its content before any token is emitted.
-Once the model knows roughly what the block says, it no longer has to guess the block's tail blind, so the order in which a block's tokens are written might matter much less.
+In continuous autoregressive language models~\citep{shao2025calm}, each block of tokens is represented by a continuous vector that encodes its content and is predicted before the block's tokens are decoded.
+(Predictive-State Flows~\citep{he2026psf} also conditions each block on a block-level vector, but its predictive state summarises the text before the block rather than the block itself, and only an optional low-dimensional realization code, limited by a KL budget, carries information about the block itself; LCLM~\citep{li2026lclm} has no block-level latent at all.)
+With a content latent of the first kind, the model knows roughly what the block says before writing it, so it no longer has to guess the block's tail blind, and the order in which a block's tokens are written might matter much less.
 We test this hypothesis with a deliberately simple discrete plan.
 
 \paragraph{Plan-conditioned model.}
@@ -1000,22 +1049,22 @@ None of the three repairs the story-level breaks, which the block heads cause.
 \label{app:related}
 
 \paragraph{Line- and block-parallel text generation.}
-The closest prior work is a series of line-parallel language models.
-LCLM interleaves natural lines of text, each starting one step after the previous, in a single causal sequence with line-staggered positions, and trains from scratch~\citep{li2026lclm}.
-It reports about 2.94 tokens per forward pass at a validation CE of 2.44 against 2.39 for an autoregressive baseline, and identifies line-boundary predictions as the main source of loss.
-LatLM~\citep{zhang2026latlm} locates the cost at the first token of each line, which is generated before the previous line has ended, and mitigates it by waiting until the previous line is a few tokens ahead or by deferring low-confidence commitments.
+The closest prior work is line-parallel: LCLM interleaves natural lines of text, each starting one step after the previous, in a single causal sequence with line-staggered positions, as a token-level model without line latents trained from scratch~\citep{li2026lclm}.
+It reports about 2.94 content tokens per forward pass, a structural count rather than a wall-clock speed-up, at a validation CE of 2.44 against 2.39 for an autoregressive baseline, and identifies line-boundary predictions as the main source of loss.
+LatLM~\citep{zhang2026latlm} locates the cost at the first token of each line, which is generated before the previous line has ended, and mitigates it by deferring low-confidence commitments or by waiting until the previous line is a few tokens ahead.
 It also argues against fixed-length units because they can split dependencies; with the seam written last, a fixed-length split no longer drops adjacent dependencies.
-Both papers keep tokens left to right within a line.
-Predictive-State Flows generates blocks in parallel from predictive states~\citep{he2026psf}.
+Both papers write each line left to right.
+Predictive-State Flows~\citep{he2026psf} generates one predictive state per block, a vector that summarises the text before that block rather than the block itself, with a flow prior over the states of all blocks jointly; it then decodes all blocks in parallel, each left to right and conditioned on the states up to its own.
+With 16 or more blocks per document, each block is also conditioned on low-dimensional realization codes of its own block and of the next one, which the prior generates with the states and which carry a limited amount of information about the blocks themselves.
 It handles boundaries with landing targets: every block's first token is generated first, and the other tokens of block $k$ read the first token of block $k+1$.
-PSF reports that removing landing targets raises first-position perplexity from 68.5 to 2293, which shows how severe the boundary problem is.
-Landing targets read to the right and are therefore non-causal; our \landing baseline reproduces this visibility pattern in the mask-only setting.
+In PSF's ablation (OpenWebText, 64 blocks of 16 tokens decoded in parallel), the judge perplexity of samples at the first position of each block is 68.5 with landing targets, 2293 when they are switched off at inference in a model trained with them, and 379 for a model retrained without them, against about 30 in the middle of a block.
+Apart from this one-token coupling and, with 16 or more blocks, the codes, PSF's decoder reads only its own block's tokens and the states up to its own; the landing targets, like the joint prior over states and codes, make PSF non-causal in the sense of Section~\ref{sec:setup}, and our \landing baseline reproduces their token-level visibility pattern without predictive states or codes.
 Continuous autoregressive language models predict one continuous vector per block of tokens~\citep{shao2025calm}; the discrete plan of Appendix~\ref{sec:latent} is a crude, low-cost stand-in for such continuous block latents.
 
 \paragraph{Bidirectional and meet-in-the-middle generation.}
-Generating a sequence from both ends towards the middle has been studied at the sentence level.
-\citet{zhou2019bothsides} generate from both sides to the middle, synchronous bidirectional translation decodes left-to-right and right-to-left together~\citep{zhou2019sbnmt}, interleaved bidirectional generation produces tokens from both ends in a single decoder~\citep{zhang2020interleaved}, and meet-in-the-middle pre-training trains a left-to-right and a right-to-left model to agree~\citep{nguyen2023meet}.
-In all of these, the two directions can read each other's tokens.
-Our \meet{d} is a block-level adaptation, used as a baseline: within a pair the forward block cannot read the reversed block to its right, which keeps the schedule causal.
+At the sentence level, \citet{zhou2019bothsides} generate from both sides to the middle, synchronous bidirectional translation decodes left-to-right and right-to-left together~\citep{zhou2019sbnmt}, interleaved bidirectional generation produces tokens from both ends in a single decoder~\citep{zhang2020interleaved}, and meet-in-the-middle pre-training trains a left-to-right and a right-to-left model to agree~\citep{nguyen2023meet}.
+Interactive bidirectional decoders condition on the opposite stream during generation; interleaved bidirectional generation assumes independence between the tokens it writes at the two ends rather than between neighbours, and finds this assumption more felicitous than that of semi-autoregressive decoding~\citep{zhang2020interleaved}.
+Meet-in-the-middle additionally distinguishes independent two-sided generation, in which candidates from the two sides are matched and verified, from an optional variant with synchronous bidirectional attention, in which each side reads the other while generating.
+Our \meet{d} baseline adapts the two-ended order to blocks under a stricter visibility constraint: the forward block of a pair cannot read the reversed block to its right, which keeps the schedule causal.
 
 \end{document}

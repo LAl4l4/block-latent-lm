@@ -1,9 +1,9 @@
 """Generate the figures and data tables for the reverse-staggered paper.
 
 Inputs (local only, gitignored):
-  runs/schedule-mask/summary.md       3-seed, 5000-step study
-  runs/schedule-mask-long/summary.md  seed 42, 20000 steps
-  runs/schedule-mask{,-tradeoff}/<arm>-s42/final.json  speed/quality sweep
+  runs/archive/stage2/schedule-mask/summary.md       3-seed, 5000-step study
+  runs/archive/stage2/schedule-mask-long/summary.md  seed 42, 20000 steps
+  runs/archive/stage2/schedule-mask{,-tradeoff}/<arm>-s42/final.json  speed/quality sweep
 
 The per-slot CE lines and the sweep costs are copied to data/*.csv, so the
 paper still builds when runs/ is absent: in that case the script reads the CSV
@@ -11,7 +11,7 @@ files back instead. Outputs are pgfplots/TikZ
 sources that main.tex \\input's, so no plotting library is needed.
 
 Usage (from the repository root):
-  D:\\Code\\venv313\\Scripts\\python.exe stage2/paper/scripts/make_figures.py
+  D:\\Code\\venv313\\Scripts\\python.exe paper/scripts/make_figures.py
 """
 
 import csv
@@ -20,12 +20,12 @@ from pathlib import Path
 import re
 
 HERE = Path(__file__).resolve().parent.parent
-ROOT = HERE.parent.parent
+ROOT = HERE.parent
 DATA, FIGURES = HERE / "data", HERE / "figures"
 
 SOURCES = {
-    "5k": ROOT / "runs/schedule-mask/summary.md",
-    "20k": ROOT / "runs/schedule-mask-long/summary.md",
+    "5k": ROOT / "runs/archive/stage2/schedule-mask/summary.md",
+    "20k": ROOT / "runs/archive/stage2/schedule-mask-long/summary.md",
 }
 # (run name, legend label, colour, mark). Colours are the first four slots of a
 # validated categorical palette; causal is a neutral dashed reference.
@@ -47,7 +47,7 @@ TRADEOFF = [
     ("segment", "segment reversal, $g=s$", "cBlue", "*",
      [("reverse8g8", 1.75), ("reverse4g4", 2.8), ("reverse2g2", 4.0)]),
 ]
-TRADEOFF_ROOTS = [ROOT / "runs/schedule-mask-tradeoff", ROOT / "runs/schedule-mask"]
+TRADEOFF_ROOTS = [ROOT / "runs/archive/stage2/schedule-mask-tradeoff", ROOT / "runs/archive/stage2/schedule-mask"]
 # Figure 1: the three s = 8 schedules, which drop 216 pairs each.
 # (label, staggered arm, order-only arm or None when the schedule keeps the natural order)
 TEASER = [
@@ -60,7 +60,7 @@ TEASER_ROWS = [
     ("\\textsc{Reverse}", "reverse", 8, 1),
     ("\\textsc{SkipFill}", "reverse", 8, 8),
 ]
-SAMPLES = ROOT / "runs/schedule-mask/sample-eval-s42-judge-s43.json"
+SAMPLES = ROOT / "runs/archive/stage2/schedule-mask/sample-eval-s42-judge-s43.json"
 
 
 def parse_summary(path):
