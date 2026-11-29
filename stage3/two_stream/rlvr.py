@@ -40,12 +40,19 @@ from stage2.schedules import token_clock
 
 
 def layout(c):
-    """(clock [N − prompt]，前半段长度，跳跃槽)。只支持按段倒序。"""
-    if c["schedule"] != "reverse" or c.get("segment", 1) <= 1:
-        raise ValueError("只针对按段倒序（reverse, segment > 1）")
+    """(clock [N − prompt]，前半段长度，跳跃槽)。只支持倒序（reverse）。
+
+    按段倒序（segment > 1）：前半段 = 最后写的 L − g 个词，从左往右写，难接的是右缝（slot L−g−1 → L−g）。
+    逐词倒序（segment = 1）：整块从右往左写；A1 取最后写的 L/2 个词（slot 0..L/2−1，slot L/2−1 先写、
+    slot 0 最后写），右边真实的 slot L/2.. 在动笔前就可见，难接的是左缝（上一块末尾 → slot 0）。
+    两种调度下 A1 重写的位置和可见范围相同（左文 + 本块 slot L/2..L−1），只是书写方向相反。
+    """
+    if c["schedule"] != "reverse":
+        raise ValueError("只针对倒序（reverse）")
+    segment = c.get("segment", 1)
     clock = token_clock(c["schedule"], c["prompt"], c["blocks"], c["block_size"], c.get("stagger"),
-                        c.get("segment", 1))[0]
-    front = c["block_size"] - c["segment"]
+                        segment)[0]
+    front = c["block_size"] - segment if segment > 1 else c["block_size"] // 2
     return clock, front, front
 
 
@@ -94,9 +101,10 @@ def rollout_a1(model, visible, clock, c, real, block, keep, draws, generator, to
     返回 (ids [batch·draws, N], 补全位置, 采样时的 log π)。
     """
     prompt, size = c["prompt"], c["block_size"]
-    front = front or size - c["segment"]
+    front = front or layout(c)[1]
     start = prompt + block * size
     positions = torch.arange(start, start + front, device=real.device)
+    positions = positions[clock[positions - prompt].argsort(stable=True)]   # 按书写顺序：前 keep 个是最先写的
     ids = real.clone()
     if keep:
         write_positions(model, ids, visible, clock, prompt, positions[:keep], generator, top_p, top_k)
@@ -146,6 +154,7 @@ def probe(args):
     for run in args.runs:
         model, visible, c = load(run, device)
         clock, front, jump = layout(c)
+        front = args.front or front
         clock = clock.to(device)
         prompt, size = c["prompt"], c["block_size"]
         judges = {Path(j).parent.name + "/" + Path(j).name: scorer(Path(j), device, autocast, c)
@@ -163,21 +172,26 @@ def probe(args):
                 bpos = torch.arange(start + front, start + size, device=device)
                 with autocast():
                     own, _, _ = rollout_a1(model, visible, clock, c, real, block, 0, 1, gen,
-                                           top_p=args.top_p)
+                                           top_p=args.top_p, front=front)
                 for name, score in judges.items():
                     add = score(own, block) - score(real, block)
                     sums[f"A1 excess | {name}"] = sums.get(f"A1 excess | {name}", 0) + add.sum(0)
                 same = (own[:, fpos] == real[:, fpos]).float().sum(0)
                 sums["A1 same-as-real"] = sums.get("A1 same-as-real", 0) + same
+                lpos = torch.arange(start - size, start, device=device)        # 上一块（左缝那一侧）
                 for prefix, ids in (("real", real), ("own", own)):
-                    swapped = ids.clone()
-                    swapped[:, bpos] = real[donor][:, bpos]
                     with torch.inference_mode(), autocast():
                         base = policy_log_probs(model, ids, visible, fpos)
-                        other = policy_log_probs(model, swapped, visible, fpos)
-                    kl = (base.exp() * (base - other)).sum(-1).sum(0)
+                    for side, pos in (("back", bpos), ("left", lpos)):
+                        if not len(pos):                                 # 整块重写时没有"本块后半段"
+                            continue
+                        swapped = ids.clone()
+                        swapped[:, pos] = real[donor][:, pos]
+                        with torch.inference_mode(), autocast():
+                            other = policy_log_probs(model, swapped, visible, fpos)
+                        kl = (base.exp() * (base - other)).sum(-1).sum(0)
+                        sums[f"{prefix} | {side}"] = sums.get(f"{prefix} | {side}", 0) + kl
                     ent = -(base.exp() * base).sum(-1).sum(0)
-                    sums[f"{prefix} | back"] = sums.get(f"{prefix} | back", 0) + kl
                     sums[f"{prefix} | entropy"] = sums.get(f"{prefix} | entropy", 0) + ent
                 count += batch
         result = {k: (v / count).tolist() for k, v in sums.items()}
@@ -198,7 +212,15 @@ def calibrate_or_train(args):
     clock, front, jump = layout(c)
     clock = clock.to(device)
     prompt, size = c["prompt"], c["block_size"]
-    window = [s for s in range(jump - 2, jump + 2)]
+    if args.front:
+        front = args.front
+    if args.window:
+        window = list(range(args.window[0], args.window[1] + 1))
+    elif c.get("segment", 1) > 1:
+        window = [s for s in range(jump - 2, jump + 2)]      # 按段倒序：右缝两侧 slot 6..9
+    else:
+        window = list(range(0, min(front + 2, size)))        # 逐词倒序：左缝在 slot 0；整段重写 + 右边两个词，成本无处可挪
+                                                             # （整块重写时就是整块 slot 0..L−1）
     score = scorer(args.reward, device, autocast, c)
     length = prompt + c["blocks"] * size
     data = Path(c["data"])
@@ -210,10 +232,10 @@ def calibrate_or_train(args):
     def step_rollout(real, block, keep):
         with autocast():
             ids, positions, _ = rollout_a1(model, visible, clock, c, real, block, keep, args.draws,
-                                           generator)
+                                           generator, front=front)
         nll, nll_real = score(ids, block), score(real, block).repeat_interleave(args.draws, 0)
         delta = (nll[:, window] - nll_real[:, window]).mean(-1)
-        completion = (nll - nll_real)[:, keep:front].mean(-1)
+        completion = (nll - nll_real)[:, positions - prompt - block * size].mean(-1)
         return ids, positions, delta, completion
 
     if args.command == "calibrate":
@@ -237,11 +259,23 @@ def calibrate_or_train(args):
     if args.delta is None:
         raise ValueError("train 需要 --delta（先用 calibrate 选）")
     keeps = "" if args.keep == [0, 1, 2, 3, 4, 5] else "-k" + "".join(map(str, args.keep))
+    keeps += f"-w{window[0]}-{window[-1]}" if args.window else ""
+    keeps += f"-f{front}" if args.front else ""
+    keeps += f"-g{args.guard:g}" if args.guard is not None else ""
     adaptive = f"-q{args.delta_quantile:g}" if args.delta_quantile > 0 else ""
     reward_model = None
     if args.reward_model:
         from stage3.two_stream.rlaif import load_reward_model   # 避免循环导入
         reward_model, rm_visible = load_reward_model(args.reward_model, device)
+    critic = None
+    if args.value:
+        # 逐词信用分配：语义价值函数 V(s_p) ≈ 写完后的成本（第 32 节），随策略在线更新
+        from stage3.two_stream.value import load_value      # 避免循环导入
+        critic, _, _ = load_value(args.value, device)
+        critic.train()
+        critic_opt = torch.optim.AdamW(critic.parameters(), lr=args.value_lr, betas=(0.9, 0.95),
+                                       weight_decay=0.1)
+        keeps += f"-critic{args.gae:g}"
     kind = "rlaif" if reward_model is not None else f"rlvr{keeps}-d{args.delta:g}{adaptive}"
     kind += (f"-rep{args.rep_penalty:g}" if args.rep_penalty > 0 else "") + args.tag
     out = args.out or Path("runs/schedule-mask-rl") / (
@@ -270,6 +304,9 @@ def calibrate_or_train(args):
                 # 自适应 δ：最近若干步 Δ 的分位数。模型变好，门槛跟着收紧，一直朝"接合处与真实文本一样自然"推。
                 threshold = float(torch.quantile(torch.cat(history), args.delta_quantile))
             reward = (delta < threshold).float()
+            if args.guard is not None:
+                # 护栏：判定窗口只盯接缝时，整段重写部分的平均多余 NLL 也不能超过 guard，防止把成本挪进片段内部
+                reward = reward * (completion < args.guard).float()
             rm_score = torch.zeros(())
             if reward_model is not None:
                 # RLAIF：奖励 = 奖励模型（模仿 Haiku 打分）给重写部分和接缝的分数，覆盖整段，没有可躲的窗口。
@@ -283,9 +320,33 @@ def calibrate_or_train(args):
                 reward = reward - args.rep_penalty * repeats
             if args.delta_quantile > 0:
                 history = (history + [delta.detach().cpu()])[-args.delta_history:]
-            grouped = reward.view(args.contexts, args.draws)
-            advantage = (grouped - grouped.mean(1, keepdim=True)).flatten()
-            advantage = advantage / (advantage.std() + 1e-6)
+            value_mse = torch.zeros(())
+            if critic is not None:
+                # 成本 = 窗口内多余 NLL（连续）+ 护栏超出部分；优势按书写顺序做 GAE：A_t = Σ λ^k (V_{t+k} − V_{t+k+1})，
+                # V_T = 实际成本。成本越低越好，所以"让预测成本下降"的那一步得正优势。
+                cost = delta.clamp(-3.0, 8.0)
+                if args.guard is not None:
+                    cost = cost + (completion - args.guard).clamp(min=0)
+                with autocast():
+                    values = critic(ids, visible, positions).float()           # [batch, T]，positions 已按书写顺序
+                value_mse = F.mse_loss(values, cost[:, None].expand_as(values))
+                critic_opt.zero_grad(set_to_none=True)
+                value_mse.backward()
+                torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+                critic_opt.step()
+                v = values.detach()
+                steps_drop = v - torch.cat((v[:, 1:], cost[:, None]), 1)
+                advantage = torch.zeros_like(v)
+                running = torch.zeros_like(cost)
+                for i in range(v.shape[1] - 1, -1, -1):
+                    running = steps_drop[:, i] + args.gae * running
+                    advantage[:, i] = running
+                advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-6)
+                reward = -cost                                                      # 记录用
+            else:
+                grouped = reward.view(args.contexts, args.draws)
+                advantage = (grouped - grouped.mean(1, keepdim=True)).flatten()
+                advantage = advantage / (advantage.std() + 1e-6)
             anchor_ids = train.batch(train.random_starts(rng, args.anchor_batch)).to(device)
             with autocast():
                 log_probs = policy_log_probs(model, ids, visible, positions)
@@ -293,7 +354,8 @@ def calibrate_or_train(args):
                 with torch.no_grad():
                     base_log_probs = policy_log_probs(base, ids, visible, positions)
                 kl_base = (log_probs.exp() * (log_probs - base_log_probs)).sum(-1).mean()
-                policy_loss = -(advantage[:, None] * logp).mean() + args.kl_base * kl_base
+                weights = advantage if advantage.dim() == 2 else advantage[:, None]
+                policy_loss = -(weights * logp).mean() + args.kl_base * kl_base
                 anchor = F.cross_entropy(model(anchor_ids, visible, targets).float().flatten(0, 1),
                                          anchor_ids[:, targets].flatten())
                 loss = policy_loss + args.anchor * anchor
@@ -309,7 +371,7 @@ def calibrate_or_train(args):
                                ("completion_excess", completion.mean()), ("kl_base", kl_base),
                                ("anchor_ce", anchor), (f"success_k{keep}", reward.mean()),
                                ("threshold", torch.tensor(threshold)), ("rm_score", rm_score),
-                               ("near_repeats", repeats.mean()),
+                               ("near_repeats", repeats.mean()), ("value_mse", value_mse),
                                ("connected", (delta < args.delta).float().mean()),
                                ("seconds", torch.tensor(time.perf_counter() - begin))):
                 sums.setdefault(key, []).append(float(value.detach()))
@@ -340,6 +402,8 @@ def main():
     pp.add_argument("--seed", type=int, default=11)
     pp.add_argument("--out", type=Path)
     pp.add_argument("--top-p", type=float, default=1.0, help="A1 重写时的 nucleus 截断（1 = 不截断）")
+    pp.add_argument("--front", type=int, help="重写本块最后写的这么多个槽（slot 0 起）；默认 L/2，"
+                    "取 L 即整块重写（逐词倒序从 slot L−1 写起，转向距离 L）")
     pp.add_argument("--device", default="cuda")
     for name in ("calibrate", "train"):
         q = sub.add_parser(name)
@@ -350,11 +414,21 @@ def main():
         q.add_argument("--contexts", type=int, default=8)
         q.add_argument("--draws", type=int, default=8)
         q.add_argument("--seed", type=int, default=7)
+        q.add_argument("--window", type=int, nargs=2, metavar=("FIRST", "LAST"),
+                       help="判定窗口（本块的槽号，含两端）；默认按段倒序 slot L−g−2..L−g+1，逐词倒序 slot 0..L/2+1")
+        q.add_argument("--front", type=int,
+                       help="重写本块最后写的这么多个槽；默认 L/2（A1），取 L 即整块重写，奖励取决于先写的词有没有为左缝留余地")
         q.add_argument("--device", default="cuda")
     qc = sub.choices["calibrate"]
     qc.add_argument("--batches", type=int, default=16)
     qt = sub.choices["train"]
     qt.add_argument("--delta", type=float, help="Δ < δ 算接上；自适应时作为起始门槛")
+    qt.add_argument("--guard", type=float,
+                    help="另加一个条件：整段重写部分的平均多余 NLL < guard 才给奖励（配合只盯接缝的 --window）")
+    qt.add_argument("--value", type=Path,
+                    help="价值函数目录（stage3.two_stream.value fit 的输出）；给出时用逐词 GAE 优势代替 GRPO 组基线")
+    qt.add_argument("--gae", type=float, default=0.9, help="GAE 的 λ（1 = 蒙特卡洛减状态基线，0 = 单步 TD）")
+    qt.add_argument("--value-lr", type=float, default=1e-4)
     qt.add_argument("--delta-quantile", type=float, default=0.0,
                     help=">0：δ 取最近 --delta-history 步所有样本 Δ 的这个分位数（自适应，一直往压平推）")
     qt.add_argument("--delta-history", type=int, default=25)

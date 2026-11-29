@@ -54,6 +54,15 @@ def clock_of(c):
     return layout(c)[0]
 
 
+def run_label(run, c):
+    """条件名里的模型标签：causal；rlvr（RL 版本）；g1（逐词倒序）；base（按段倒序底座）。"""
+    if c["schedule"] == "causal":
+        return "causal"
+    if "rlvr" in Path(run).name:
+        return "rlvr"
+    return "g1" if c.get("segment", 1) <= 1 else "base"
+
+
 def views(tokenizer, ids, start):
     t = ids.tolist()
     left = tokenizer.decode(t[:start])
@@ -122,7 +131,7 @@ def make1(args):
         for p in args.top_p:
             ids, cm = sample(run, real, blocks, p, args.seed, 1, device, autocast)
             kind = "causal" if cm["schedule"] == "causal" else "reverse"
-            label = "causal" if kind == "causal" else ("rlvr" if "rlvr" in run.name else "base")
+            label = run_label(run, cm)
             for i in range(args.contexts):
                 rows.append(ids[i][0])
                 meta.append({"cond": f"{label} p{p:g}", "label": label, "model": str(run), "kind": kind,
@@ -180,7 +189,7 @@ def extend(args):
     for run in args.runs:
         ids, cm = sample(run, real, blocks, args.top_p, cfg["seed"], 1, device, autocast, args.top_k)
         kind = "causal" if cm["schedule"] == "causal" else "reverse"
-        label = "causal" if kind == "causal" else ("rlvr" if "rlvr" in run.name else "base")
+        label = run_label(run, cm)
         for i, b in enumerate(blocks):
             rows.append(ids[i][0])
             m = {"cond": f"{label} {tag}", "label": label, "model": str(run), "kind": kind,
@@ -238,9 +247,10 @@ def make2(args):
     print(f"{len(items)} items: " + ", ".join(f"{k} ({n})" for k, n in files))
 
 
-def read_scores(directory, prefix):
+def read_scores(directory, prefix, judge="scores"):
+    """judge = "scores"：Haiku 子代理的分数；"qwen" 等：stage3.two_stream.local_grade 写出的 <tag>_*.jsonl。"""
     out = {}
-    for path in sorted(directory.glob(f"scores_{prefix}_*.jsonl")):
+    for path in sorted(directory.glob(f"{judge}_{prefix}_*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line:
@@ -372,9 +382,10 @@ def analyze(args):
     meta = json.loads((args.dir / "meta.json").read_text(encoding="utf-8"))
     scores = {}
     for group in sorted({m["group"] for m in meta}):
-        scores |= read_scores(args.dir, group)
-    suspect = misaligned(args.dir)
-    print(f"编号可能错位的分数：{suspect if suspect else '无'}")
+        scores |= read_scores(args.dir, group, args.judge)
+    if args.judge == "scores":                     # 本地模型逐条打分，不会写错 id
+        suspect = misaligned(args.dir)
+        print(f"编号可能错位的分数：{suspect if suspect else '无'}")
     print(f"实验 1：{len(scores)}/{len(meta)} 条有分数")
     table, per = {}, {}
     for m in meta:
@@ -394,7 +405,7 @@ def analyze(args):
     settings = sorted({c.split(" ", 1)[1] for c in conds if " " in c},
                       key=lambda s: (s.endswith("(anchor)"), s))
     pairs = []
-    for label in ("base", "rlvr", "causal"):
+    for label in ("base", "rlvr", "g1", "causal"):
         for view in ("visible", "full", "cont"):
             mine = [s for s in settings if (f"{label} {s}", view) in per]
             pairs += [((f"{label} {a}", view), (f"{label} {b}", view))
@@ -402,7 +413,8 @@ def analyze(args):
     for s in settings:
         for view in ("visible", "full"):
             pairs.append(((f"rlvr {s}", view), (f"base {s}", view)))
-        for label in ("base", "rlvr"):
+            pairs.append(((f"g1 {s}", view), (f"base {s}", view)))
+        for label in ("base", "rlvr", "g1"):
             pairs.append(((f"{label} {s}", "visible"), (f"{label} {s}", "full")))
             pairs.append(((f"{label} {s}", "visible"), (f"causal {s}", "cont")))
         pairs.append(((f"causal {s}", "cont"), ("real", "cont")))
@@ -414,7 +426,7 @@ def analyze(args):
 
     if (args.dir / "bestof.json").exists():
         best = json.loads((args.dir / "bestof.json").read_text(encoding="utf-8"))
-        bs = read_scores(args.dir, "b")
+        bs = read_scores(args.dir, "b", args.judge)
         by = {}
         for m in best:
             if m["id"] in bs:
@@ -429,7 +441,7 @@ def analyze(args):
                 print(f"  上下文 {ctx}: 合格 {sum(x >= 7 for x in s):2d}/{len(s)}  分数 {s}")
         if (args.dir / "recheck.json").exists():
             picks = json.loads((args.dir / "recheck.json").read_text(encoding="utf-8"))
-            rs = read_scores(args.dir, "r")
+            rs = read_scores(args.dir, "r", args.judge)
             first = {m["id"]: bs.get(m["id"]) for m in best}
             print("  复核（另一个 Haiku 子代理）：")
             for how in ("semantic", "nll", "random"):
@@ -481,6 +493,7 @@ def main():
     hm.add_argument("--count", type=int, default=20)
     an = sub.add_parser("analyze")
     an.add_argument("--dir", type=Path, required=True)
+    an.add_argument("--judge", default="scores", help="scores = Haiku；qwen = 本地模型（local_grade 的 --tag）")
     args = p.parse_args()
     {"make1": make1, "make2": make2, "extend": extend, "pick2": pick2, "human": human,
      "analyze": analyze}[args.command](args)

@@ -81,3 +81,45 @@ def test_truncate_applies_top_k_then_top_p():
     assert torch.allclose(truncate(probs, top_k=2), torch.tensor([[0.4, 0.3, 0.0, 0.0]]) / 0.7)
     # top-k 3 后是 [4/9, 3/9, 2/9]；top-p 0.7 留下前两个（4/9 < 0.7 ≤ 7/9）
     assert torch.allclose(truncate(probs, top_p=0.7, top_k=3), torch.tensor([[4 / 7, 3 / 7, 0.0, 0.0]]))
+
+
+def test_token_reverse_a1_writes_slots_right_to_left_and_never_reads_the_next_block():
+    """逐词倒序（g = 1）：A1 重写 slot 0..7，slot 7 先写、slot 0 最后写；下一块改动不影响重写结果。"""
+    c = {"schedule": "reverse", "stagger": 8, "segment": 1, "prompt": 4, "blocks": 3, "block_size": 16}
+    torch.manual_seed(0)
+    model = TwoStreamLM(30, N, 32, 2, 2, 64).eval()
+    visible = visibility("reverse", c["prompt"], c["blocks"], c["block_size"], 8, 1)
+    clock, front, _ = layout(c)
+    assert front == 8
+    block = 1
+    start = c["prompt"] + block * c["block_size"]
+    span = clock[start - c["prompt"] : start - c["prompt"] + 8]
+    assert (span.diff() < 0).all()                               # 从右往左写
+    assert span.min() > clock[start - c["prompt"] - 16 : start - c["prompt"]].max()   # 上一块已写完
+    real = torch.randint(0, 30, (2, N))
+    changed = real.clone()
+    changed[:, start + 16 :] = torch.randint(0, 30, (2, N - start - 16))
+    x = rollout_a1(model, visible, clock, c, real, block, 0, 1, torch.Generator().manual_seed(3))[0]
+    y = rollout_a1(model, visible, clock, c, changed, block, 0, 1, torch.Generator().manual_seed(3))[0]
+    assert torch.equal(x[:, start : start + 8], y[:, start : start + 8])
+    assert torch.equal(x[:, start + 8 : start + 16], real[:, start + 8 : start + 16])
+
+
+def test_token_reverse_keep_prefix_is_the_first_written_slots():
+    """逐词倒序：前 keep 个共享的词是最先写的 slot 7、6，补全只采 slot 5..0，log π 与一次前向一致。"""
+    c = {"schedule": "reverse", "stagger": 8, "segment": 1, "prompt": 4, "blocks": 3, "block_size": 16}
+    torch.manual_seed(0)
+    model = TwoStreamLM(30, N, 32, 2, 2, 64).eval()
+    visible = visibility("reverse", c["prompt"], c["blocks"], c["block_size"], 8, 1)
+    clock = layout(c)[0]
+    real = torch.randint(0, 30, (3, N))
+    block, draws = 1, 4
+    start = c["prompt"] + block * c["block_size"]
+    ids, positions, logp = rollout_a1(model, visible, clock, c, real, block, 2, draws,
+                                      torch.Generator().manual_seed(0))
+    assert positions.tolist() == list(range(start + 5, start - 1, -1))
+    shared = ids.view(3, draws, N)[:, :, start + 6 : start + 8]
+    assert (shared == shared[:, :1]).all()
+    recomputed = policy_log_probs(model, ids, visible, positions)
+    recomputed = recomputed.gather(-1, ids[:, positions][..., None])[..., 0]
+    assert torch.allclose(recomputed, logp, atol=1e-5)
