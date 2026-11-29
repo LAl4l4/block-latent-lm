@@ -7,7 +7,7 @@ rem   forward8 rank 8     question 1: given z and H, does reverse still help at 
 rem   causal rank 8       upper bound (token by token, no parallelism)
 rem Finished runs (final.json) are skipped; an unfinished run directory is deleted and retrained,
 rem so the sweep can be resumed after Ctrl+C.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

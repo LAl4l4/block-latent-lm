@@ -1,7 +1,7 @@
 @echo off
 rem Speed vs jumps trade-off: stagger s = 4, 2, 1 (parallelism 16/s in steady state), small model, 5k steps.
 rem reverse s with g=s (segment reversal), reverse s with g=1 (token reversal) and forward s at the same speed.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

@@ -1,6 +1,6 @@
 @echo off
 rem Meet-in-the-middle with a block plan. Waits for run_schedule_meet.bat.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

@@ -1,5 +1,6 @@
 .venv/
 .tmp/
+/tmp/
 /data/
 /runs/
 *.tmp
@@ -17,4 +18,32 @@ htmlcov/
 *.parquet
 
 # LaTeX build output
-stage2/paper/build/
+paper/build/
+
+.memoryanchor
+
+CLAUDE.md
+
+.mcp.json
+
+.codex
+
+CODEBUDDY.md
+
+.codebuddy
+
+.opencode
+
+opencode.json
+
+.claude
+
+.github
+
+.qoder
+
+.qwen
+
+QWEN.md
+
+.zcode

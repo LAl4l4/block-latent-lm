@@ -1,6 +1,6 @@
 @echo off
 rem Sample eval for long (20k) and wide runs, cross-judged by the other set's causal model. Runs after the capacity check.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

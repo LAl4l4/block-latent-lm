@@ -2,7 +2,7 @@
 rem Schedule-cost study (docs\idea-reverse-staggered-decoding.md, validation step 1).
 rem Token-level two-stream LM; only the attention mask differs between arms.
 rem Logs and results: runs\schedule-mask\ ; progress: runs\schedule-mask\status.txt
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

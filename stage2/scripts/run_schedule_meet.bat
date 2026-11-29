@@ -1,6 +1,6 @@
 @echo off
 rem User's original scheme: pairs of blocks decoded together, forward + reverse, meeting at the seam.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

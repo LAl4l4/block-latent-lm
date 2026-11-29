@@ -3,7 +3,7 @@ rem Overnight schedule study (docs\idea-reverse-staggered-decoding.md).
 rem Waits for run_schedule_mask.bat, then: B new schedules (seed 42), E sample eval,
 rem C seeds 43/44 for core arms, D 20000-step training to test learnability.
 rem Progress: runs\schedule-mask\overnight-status.txt
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

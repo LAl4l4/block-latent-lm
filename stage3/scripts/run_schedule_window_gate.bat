@@ -1,7 +1,7 @@
 @echo off
 rem Window decoder with gated left-attention and robustness training (z noise, word corruption).
 rem 5 arms x capacity 64/128. Finished runs are skipped, unfinished ones retrained.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

@@ -1,6 +1,6 @@
 @echo off
 rem Plan-conditioned schedules: does a per-block discrete plan (4 codes x 16) absorb the ordering cost?
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

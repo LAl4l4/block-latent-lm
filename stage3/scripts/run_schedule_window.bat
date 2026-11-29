@@ -2,7 +2,7 @@
 rem CALM-style strong z + small window decoder (own z, written words of 2 left blocks).
 rem 6 arms x capacity 64/128/32 nats per block. Finished runs (final.json) are skipped;
 rem an unfinished run directory is deleted and retrained, so the sweep can be resumed.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

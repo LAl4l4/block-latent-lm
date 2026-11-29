@@ -1,6 +1,6 @@
 @echo off
 rem Capacity check: does the ordering cost shrink with a wider model? Runs after the overnight batch.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

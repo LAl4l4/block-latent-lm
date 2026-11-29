@@ -4,7 +4,7 @@
 
 - **提出人：** 本项目作者（用户本人）。
 - **时间：** 2026-10-31 05:03:50（本机时区 UTC+11），即 2026-10-30T18:03:50.255Z。
-- **出处：** Claude Code 会话 `cde3afc1-cfaa-4720-a1e6-2fdfc06b9351` 中的用户消息，uuid `939a9d66-25a0-4f3b-858c-80dba9bef214`。本地记录文件为 `C:\Users\lqr\.claude\projects\D--Code-latent-ar-async-decoder\cde3afc1-cfaa-4720-a1e6-2fdfc06b9351.jsonl`。
+- **出处：** Claude Code 会话 `cde3afc1-cfaa-4720-a1e6-2fdfc06b9351` 中的用户消息，uuid `939a9d66-25a0-4f3b-858c-80dba9bef214`。本地记录文件为 `C:\Users\lqr\.claude\projects\D--Code-latent-ar-async-decoder\cde3afc1-cfaa-4720-a1e6-2fdfc06b9351.jsonl`（仓库目录 2026-11-07 改名为 `BlockParallelLM`，这份记录没有移动，仍在原路径）。
 - **原话：** "我忽然想到了个很离谱的做法，直接从后往前解码不就好了吗，这样首词的时候可以直接连一个attention到t-1的尾巴"
 - **背景：** 当时刚得到第 1 步结果。延迟反馈让第二块的首词代价达到 2.8 nats（[paper-plan.md](../../stage1/docs/paper-plan.md) 第 1 步），这个想法就是针对它提出的。
 - **此前的工作背景（用户 2026-10-31 补充）：** 在这个想法之前，项目里的 AI 辅助工作有两部分：

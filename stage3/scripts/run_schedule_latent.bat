@@ -1,6 +1,6 @@
 @echo off
 rem Continuous block latents (VAE, 4 slots x 16 dims): small model 5k steps, then wide model 20k steps.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

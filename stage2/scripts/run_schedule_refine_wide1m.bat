@@ -2,7 +2,7 @@
 rem 1) Refine study (small model, 5k steps): re-decode the jump token (reverse8g8) or the block head (forward8)
 rem    once the block is written; samples judged by an independently trained causal model (seed 43).
 rem 2) Scaling check without overfitting: wide model 20k steps on 1M stories (219M tokens, same tokenizer and dev set).
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

@@ -1,6 +1,6 @@
 @echo off
 rem Token-level reversal (g=1) with a block plan: does a plan help g=1 more than g=8?
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

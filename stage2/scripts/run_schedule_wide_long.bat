@@ -1,6 +1,6 @@
 @echo off
 rem Scaling check with enough data: wide model (d=512, 8 layers) for 20k steps, causal vs order-only reverse16g8.
-cd /d D:\Code\latent-ar-async-decoder
+cd /d "%~dp0..\.."
 set PY=D:\Code\venv313\Scripts\python.exe
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8
