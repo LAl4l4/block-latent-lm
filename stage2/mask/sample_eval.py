@@ -29,6 +29,7 @@ def load(run, device):
     model = TwoStreamLM(
         saved["model"]["token.weight"].shape[0], length,
         c["dim"], c["layers"], c["heads"], c["ff_dim"],
+        pos_emb=c.get("pos_emb", "learned"),
     )
     model.load_state_dict(saved["model"])
     visible = visibility(
@@ -106,6 +107,8 @@ def main():
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=2042)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--save-ids", type=Path,
+                   help="另存全部样本的 token id（含真实文本），供其他评委（如预训练 LM）对同一批样本打分")
     p.add_argument("--device", default="cuda")
     args = p.parse_args()
     device = torch.device(args.device)
@@ -135,6 +138,7 @@ def main():
         }
 
     results = {"reference_real_text": score(real)}
+    saved = {"reference_real_text": real.int().cpu()}
     for name in args.runs:
         model, visible, c = load(args.root / name, device)
         if (c["prompt"], c["blocks"], c["block_size"]) != (prompt, blocks, size):
@@ -154,6 +158,7 @@ def main():
                 for i in range(0, args.prompts, args.batch_size)
             ])
         for label, ids in variants.items():
+            saved[label] = ids.int().cpu()
             results[label] = score(ids) | {
                 "serial_steps": steps,
                 "tokens_per_step": blocks * size / steps,
@@ -170,6 +175,11 @@ def main():
                   flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    if args.save_ids:
+        args.save_ids.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"prompt": prompt, "blocks": blocks, "block_size": size,
+                    "seed": args.seed, "temperature": args.temperature, "ids": saved},
+                   args.save_ids)
 
 
 if __name__ == "__main__":

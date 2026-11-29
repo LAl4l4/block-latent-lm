@@ -97,6 +97,8 @@ def main():
     p.add_argument("--layers", type=int, default=6)
     p.add_argument("--heads", type=int, default=4)
     p.add_argument("--ff-dim", type=int, default=768)
+    p.add_argument("--pos-emb", choices=TwoStreamLM.POS_EMBS, default="learned",
+                   help="位置编码：learned（绝对可学习）或 rope（相对旋转位置编码）")
     p.add_argument("--steps", type=int, default=5000)
     p.add_argument("--epochs", type=float, default=0.0,
                    help=">0：按 epoch 无放回遍历训练集（随机起始偏移、不重叠窗口、打乱），步数由此决定")
@@ -155,7 +157,8 @@ def main():
         )
         refine = (jumps.to(device), rows.to(device), content.to(device))
     model = TwoStreamLM(
-        metadata["vocab_size"], length, args.dim, args.layers, args.heads, args.ff_dim
+        metadata["vocab_size"], length, args.dim, args.layers, args.heads, args.ff_dim,
+        pos_emb=args.pos_emb,
     ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1,

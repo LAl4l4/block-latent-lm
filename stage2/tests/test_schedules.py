@@ -202,3 +202,45 @@ def test_meet_seam_and_distance():
     # 组与组之间不丢任何依赖：第 2 块能读到第 1 块全部。
     v = visibility("meet", PROMPT, BLOCKS, L, 1)
     assert v[PROMPT + 2 * L, PROMPT + L : PROMPT + 2 * L].all()
+
+
+def test_rope_exact_visibility_and_shift_invariance():
+    """RoPE 双流模型：float64 下精确遵守可见性（无泄漏）且具有严格的相对平移不变性。"""
+    torch.manual_seed(0)
+    prompt, blocks, size = 8, 3, 8
+    n = prompt + blocks * size
+    model = TwoStreamLM(64, n, 32, 3, 4, 64, pos_emb="rope").double().eval()
+    targets = torch.arange(prompt, n)
+    batch = torch.randint(0, 64, (1, n)).repeat(n + 1, 1)
+    for position in range(n):
+        batch[position + 1, position] = (batch[position + 1, position] + 1) % 64
+    for schedule, stagger, segment in [
+        ("causal", None, 1), ("forward", 4, 1), ("reverse", 4, 1), ("reverse", 4, 4), ("landing", None, 1),
+    ]:
+        v = visibility(schedule, prompt, blocks, size, stagger, segment)
+        with torch.no_grad():
+            out = model(batch, v, targets)
+        change = (out[1:] - out[:1]).abs().amax(-1)
+        seen = v[targets].T
+        assert change[~seen].max() == 0, (schedule, stagger, segment)
+        assert (change[seen] > 0).all(), (schedule, stagger, segment)
+
+    # 平移不变性：同一局部上下文整体右移 shift 格，预测 logits 必须完全一致。
+    shift = 5
+    seq = torch.randint(0, 64, (1, 8))
+    ids_a = torch.zeros(1, n, dtype=torch.long)
+    ids_b = torch.zeros(1, n, dtype=torch.long)
+    ids_a[0, :8] = seq
+    ids_b[0, shift : shift + 8] = seq
+    va = torch.zeros(n, n, dtype=torch.bool)
+    vb = torch.zeros(n, n, dtype=torch.bool)
+    # 双向局部窗口（不含自己）：模拟合龙查询（左侧 0..3 和右侧 5..7 可见，预测 4）
+    for i in range(8):
+        for j in range(8):
+            if i != j and j != 4:
+                va[i, j] = True
+                vb[i + shift, j + shift] = True
+    with torch.no_grad():
+        la = model(ids_a, va, torch.tensor([4]))
+        lb = model(ids_b, vb, torch.tensor([4 + shift]))
+    assert torch.allclose(la, lb, atol=1e-12)
