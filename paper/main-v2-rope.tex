@@ -342,6 +342,7 @@ With one epoch over the full million stories (219M tokens; seed 42), causal cros
 The ordering cost falls by 4\% for \sfill and 1\% for \rev, against 8--11\% with learned absolute positions (Appendix~\ref{app:rope}), and a second seed of \sfill and \rev reproduces their total cost to within 0.006.
 The information cost grows for \fwd at both speeds and for \rev at full parallelism, and the cost of \landing grows as well, whereas it stays below three hundredths of a nat for the two schedules whose dropped pairs are all at least 17 tokens apart: a better-trained model uses nearby context more and loses more when it is cut.
 Every margin in favour of writing the seam last therefore widens, by a tenth to a fifth (Table~\ref{tab:main}).
+A single-seed capacity check on the earlier learned-position testbed ($4.4\times$ larger, 31.5M parameters) behaves in the same way: the ordering cost of \sfill does not shrink while the cost of \fwd rises, widening the margin further (Appendix~\ref{app:rope}).
 
 \paragraph{\rev draws level with read-ahead.}
 In samples, where our judge preferred \landing after 5000 steps, the two are within 0.04 nats after one epoch and Qwen now prefers \rev (Table~\ref{tab:samples}); \rev reaches this while committing each block from the past alone, whereas \landing holds back a block of lookahead.
@@ -398,7 +399,7 @@ Arbitrary-order generation~\citep{pannatier2024sigma}, fill-in-the-middle~\citep
 \section{Limitations}
 \label{sec:limitations}
 
-Our experiments use TinyStories, one model size of 7.2M parameters, three seeds at 5000 steps and one or two after one epoch, and count parallelism in serial steps rather than wall-clock time; reversed orders also delay the first readable token by a block.
+Our experiments use TinyStories, a 7.2M-parameter model (plus a single-seed 31.5M capacity check on the earlier learned-position testbed; Appendix~\ref{app:rope}), three seeds at 5000 steps and one or two after one epoch, and count parallelism in serial steps rather than wall-clock time; reversed orders also delay the first readable token by a block.
 The reimplemented baselines match our models in size, data and steps but not in objective or compute, BD3-LM's likelihood is a bound, and seven MTP heads overload a trunk of this size.
 Both judges favour narrow distributions; we ran no temperature sweep and used top-$p$ only within a schedule.
 The LLM judge, branching and RL results come from the earlier learned-position testbed, where the LLM judge agrees only moderately with one human rater on 20--60 contexts per comparison and RL used one seed.
@@ -415,7 +416,7 @@ What reordering leaves is a fill-in junction, a learning problem that shrinks wi
 \section{Future work}
 \label{sec:future}
 
-Larger models, natural text and wall-clock measurements would show whether the ordering cost, which more data barely reduced here, falls with model size, and reasoning tasks whether it rises, since committing an answer before its reasoning costs diffusion models accuracy~\citep{yeom2026answerfirst}.
+Much larger models, natural text and wall-clock measurements would show whether the ordering cost, which neither ten times more data nor the 31.5M learned-position model reduced here, falls at larger scales, and reasoning tasks whether it rises, since committing an answer before its reasoning costs diffusion models accuracy~\citep{yeom2026answerfirst}.
 Writing the seam last is orthogonal to verification and read-ahead: such a decoder could draft for a causal verifier or keep one token of lookahead.
 The junction reward should be repeated on the current models, with rewards that see meaning and a formal human evaluation.
 
@@ -681,6 +682,50 @@ The best schedules we tested thus form a single front, \sfill at 1.75 tokens per
     4.00 & 2 & 0.482 (1) & \textbf{0.386} (18) & 0.470 (17) \\
     5.09 & 1 & 0.522 (1) & \textbf{0.417} (17) & $-$ \\
     7.00 & 0 & 0.571 (1) & \textbf{0.459} (16) & $-$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Model capacity (learned positions).}
+We also tested a $4.4\times$ larger model in the learned-position testbed (width 512, 8 layers, 8 heads, feed-forward width 1536; 31.5M parameters, trained with \opt{dim 512} \opt{layers 8} \opt{heads 8} \opt{ff-dim 1536} and, for the longer runs, \opt{steps 20000}; seed 42).
+At 5000 steps (Table~\ref{tab:wide}), the ordering cost of \sfill does not shrink with capacity (0.256 to 0.272) and its information cost stays small (0.024), while the cost of \fwd rises (0.353 to 0.389), plausibly because a stronger model relies more on adjacent context and loses more when it is cut; the margin of \sfill over \fwd therefore grows from 0.083 to 0.093.
+Over 20{,}000 steps on the 22M-token training set (Table~\ref{tab:widelong}), the wide ordering cost appears to fall to 0.146, but only because the wide \causal baseline overfits after 15k steps (training CE 1.32 against development CE 1.705, whereas the order-only model overfits far less, 1.69 against 1.85).
+On 219M tokens (less than one epoch in 20k steps), training and development CE stay close (1.51 and 1.56) and the wide ordering cost is 0.242 at 20k steps, matching the base model: its infilled head recovers only about two fifths of the right half's excess ($-2.62$ against $+6.49$ nats per block, with the jump token still at 4.95).
+Across 7.2M--31.5M parameters with enough data, capacity alone does not remove the ordering cost.
+
+\begin{table}[h]
+  \centering
+  \caption{Model capacity at 5000 steps (learned positions, seed 42, 1.75 tokens per step). Cost vs.\ \causal of the same size; the last column shows the base model at 20{,}000 steps for comparison.}
+  \label{tab:wide}
+  \small
+  \begin{tabular}{lrrr}
+    \toprule
+     & Base (7.2M) & Wide (31.5M) & Base, 20k steps \\
+    \midrule
+    \causal CE                              & 1.977 & 1.772 & 1.748 \\
+    \sfill, order only (ordering cost)      & 0.256 & 0.272 & 0.226 \\
+    \sfill                                  & 0.271 & 0.296 & 0.246 \\
+    \fwd                                    & 0.353 & 0.389 & 0.355 \\
+    \fwd $-$ \sfill                         & 0.083 & 0.093 & 0.109 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[h]
+  \centering
+  \caption{Ordering cost (order-only \sfill $-$ \causal, steady-state CE, nats/token) at checkpoints of single 20{,}000-step runs (learned positions, seed 42). Only these two schedules were trained at the wide size (31.5M) for 20{,}000 steps; intermediate checkpoints lie in the high-learning-rate part of the 20k-step cosine schedule.}
+  \label{tab:widelong}
+  \small
+  \begin{tabular}{rrrrrrr}
+    \toprule
+    & \multicolumn{2}{c}{Base (7.2M), 22M tokens} & \multicolumn{2}{c}{Wide (31.5M), 22M (overfits)} & \multicolumn{2}{c}{Wide (31.5M), 219M tokens} \\
+    \cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+    Step & Causal CE & Ordering cost & Causal CE & Ordering cost & Causal CE & Ordering cost \\
+    \midrule
+    5k  & 2.041 & 0.247 & 1.878 & 0.265 & 1.855 & 0.277 \\
+    10k & 1.881 & 0.245 & 1.730 & 0.234 & 1.685 & 0.257 \\
+    15k & 1.788 & 0.233 & 1.659 & 0.190 & 1.566 & 0.248 \\
+    20k & 1.748 & 0.226 & 1.652 & 0.146 & 1.508 & \textbf{0.242} \\
     \bottomrule
   \end{tabular}
 \end{table}
