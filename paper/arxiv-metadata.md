@@ -2,6 +2,8 @@
 
 The upload is `arxiv-upload.zip`, built from `main.tex` (ICLR 2027 layout, "Preprint" header, named author) by `scripts/make_upload.py`.
 
+**Zenodo first (2026-12-01).** Version 2 (`main-v2-rope.tex`, rotary positions) is public on Zenodo as a preprint: DOI [10.5281/zenodo.24706462](https://doi.org/10.5281/zenodo.24706462), concept DOI [10.5281/zenodo.24706461](https://doi.org/10.5281/zenodo.24706461). Details are in `zenodo-metadata.md`. arXiv's own DOI field is for a journal version, so don't put the Zenodo DOI there. Once the paper is on arXiv, link the two from the Zenodo record instead.
+
 ## Title
 
 Write the Seam Last: Which Dependencies Should a Block-Parallel Decoder Drop?
